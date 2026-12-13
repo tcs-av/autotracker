@@ -1,0 +1,21 @@
+[Unit]
+Description=Standalone Headless Canon PTZ Auto-Tracker Appliance
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tcslive
+Group=tcslive
+WorkingDirectory=/opt/autotracker
+Environment="PYTHONUNBUFFERED=1"
+Environment="OMP_NUM_THREADS=8"
+Environment="OPENBLAS_NUM_THREADS=8"
+Environment="MKL_NUM_THREADS=8"
+Environment="OMP_WAIT_POLICY=PASSIVE"
+ExecStart=/opt/autotracker/venv/bin/uvicorn web_app:app --host 0.0.0.0 --port 8000 --workers 1
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

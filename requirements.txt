@@ -1,0 +1,9 @@
+opencv-python-headless
+fastapi
+uvicorn[standard]
+ultralytics
+onnx
+onnxslim
+onnxruntime
+openvino
+requests

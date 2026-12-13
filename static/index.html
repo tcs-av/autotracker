@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Canon PTZ Auto-Tracker</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div>
+        <h1>Canon PTZ Auto-Tracker</h1>
+        <p class="subtitle">Headless CPU Appliance Dashboard</p>
+      </div>
+      <div class="status-group">
+        <span id="statusBadge" class="badge badge-disconnected">Camera Disconnected</span>
+      </div>
+    </header>
+
+    <section class="control-card">
+      <div class="tracking-toggle-row">
+        <div>
+          <h2>Auto-Tracking</h2>
+          <p id="trackingHint" class="hint">Motors stopped safely. Toggle ON to begin PTZ tracking.</p>
+        </div>
+        <button id="trackingToggleBtn" class="toggle-btn off" type="button" aria-pressed="false">
+          <span class="toggle-dot"></span>
+          <span id="trackingBtnLabel">TRACKING OFF</span>
+        </button>
+      </div>
+
+      <div class="metrics-grid">
+        <div class="metric">
+          <span class="metric-label">Stream FPS</span>
+          <span id="metricFps" class="metric-value">0.0</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Inference</span>
+          <span id="metricInf" class="metric-value">0.0 ms</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Encoder (Pan / Tilt)</span>
+          <span id="metricEnc" class="metric-value">0 / 0</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Target</span>
+          <span id="metricTarget" class="metric-value">None</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">XC Control</span>
+          <span id="metricXc" class="metric-value">Offline</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Viewers</span>
+          <span id="metricViewers" class="metric-value">0</span>
+        </div>
+      </div>
+      <div id="modelBanner" class="banner hidden"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-header collapsible-header" id="previewToggleHeader">
+        <div>
+          <h2>Live Video Preview</h2>
+          <p class="hint">Overlay drawing and JPEG encoding run only while expanded.</p>
+        </div>
+        <button id="previewToggleBtn" class="btn-secondary" type="button">Show Preview</button>
+      </div>
+      <div id="previewContainer" class="preview-container hidden">
+        <img id="videoFeed" alt="Live Auto-Tracker Video Feed" />
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2>Live Settings</h2>
+          <p class="hint">Changes save to <code>config.json</code> and apply immediately without restarting.</p>
+        </div>
+        <span id="saveStatus" class="save-status"></span>
+      </div>
+
+      <form id="settingsForm" class="settings-form">
+        <fieldset>
+          <legend>Camera &amp; Stream</legend>
+          <div class="field-grid">
+            <label>
+              <span>Camera IP</span>
+              <input type="text" name="camera_ip" placeholder="192.168.1.100" />
+            </label>
+            <label>
+              <span>XC HTTP Port</span>
+              <input type="number" name="xc_port" min="1" max="65535" />
+            </label>
+            <label class="span-2">
+              <span>RTSP URL</span>
+              <input type="text" name="rtsp_url" placeholder="rtsp://user:pass@ip/rtpstream/config1" />
+            </label>
+            <label>
+              <span>XC Username</span>
+              <input type="text" name="xc_username" autocomplete="off" />
+            </label>
+            <label>
+              <span>XC Password</span>
+              <input type="password" name="xc_password" autocomplete="off" />
+            </label>
+            <label>
+              <span>Encoder Poll (Hz)</span>
+              <input type="number" step="0.5" min="1" max="60" name="encoder_poll_hz" />
+            </label>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Detection &amp; Model</legend>
+          <div class="field-grid">
+            <label class="span-2">
+              <span>Exported Model Path</span>
+              <input type="text" name="model_path" />
+            </label>
+            <label>
+              <span>Confidence Threshold</span>
+              <input type="number" step="0.01" min="0.01" max="1" name="confidence_threshold" />
+            </label>
+            <label>
+              <span>Inference Image Size</span>
+              <input type="number" step="32" min="160" max="1280" name="inference_imgsz" />
+            </label>
+            <label class="span-2">
+              <span>Target Class Priority (comma-separated)</span>
+              <input type="text" name="target_class_priority" placeholder="action, ball, person" />
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" name="enable_model_inference" />
+              <span>Enable Model Inference</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" name="debug_encoder_tracking" />
+              <span>Show Encoder Debug Overlay</span>
+            </label>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>PD Gains &amp; Deadbands</legend>
+          <div class="field-grid">
+            <label>
+              <span>Min Pan Speed</span>
+              <input type="number" min="10" max="10000" name="min_pan_speed" />
+            </label>
+            <label>
+              <span>Max Pan Speed</span>
+              <input type="number" min="10" max="10000" name="max_pan_speed" />
+            </label>
+            <label>
+              <span>Min Tilt Speed</span>
+              <input type="number" min="10" max="10000" name="min_tilt_speed" />
+            </label>
+            <label>
+              <span>Max Tilt Speed</span>
+              <input type="number" min="10" max="10000" name="max_tilt_speed" />
+            </label>
+            <label>
+              <span>Pan Kd</span>
+              <input type="number" step="0.01" min="0" max="5" name="pan_kd" />
+            </label>
+            <label>
+              <span>Tilt Kd</span>
+              <input type="number" step="0.01" min="0" max="5" name="tilt_kd" />
+            </label>
+            <label>
+              <span>Deadband Enter X (px)</span>
+              <input type="number" min="0" name="deadband_enter_x" />
+            </label>
+            <label>
+              <span>Deadband Exit X (px)</span>
+              <input type="number" min="0" name="deadband_exit_x" />
+            </label>
+            <label>
+              <span>Deadband Enter Y (px)</span>
+              <input type="number" min="0" name="deadband_enter_y" />
+            </label>
+            <label>
+              <span>Deadband Exit Y (px)</span>
+              <input type="number" min="0" name="deadband_exit_y" />
+            </label>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Recovery &amp; Encoder Endstops</legend>
+          <div class="field-grid">
+            <label>
+              <span>Lost Debounce (s)</span>
+              <input type="number" step="0.1" min="0" name="target_lost_debounce_seconds" />
+            </label>
+            <label>
+              <span>Scan Duration (s)</span>
+              <input type="number" step="0.1" min="0.1" name="scan_duration_seconds" />
+            </label>
+            <label>
+              <span>Scan Speed Multiplier</span>
+              <input type="number" step="0.05" min="0.05" max="1" name="scan_speed_multiplier" />
+            </label>
+            <label>
+              <span>Center Encoder</span>
+              <input type="number" name="center_encoder" />
+            </label>
+            <label>
+              <span>Left Endstop</span>
+              <input type="number" name="left_endstop" />
+            </label>
+            <label>
+              <span>Right Endstop</span>
+              <input type="number" name="right_endstop" />
+            </label>
+            <label>
+              <span>Hard-Stop Margin (steps)</span>
+              <input type="number" min="0" name="hard_stop_margin_steps" />
+            </label>
+          </div>
+        </fieldset>
+
+        <div class="form-actions">
+          <button type="button" id="reloadConfigBtn" class="btn-secondary">Reload</button>
+          <button type="submit" class="btn-primary">Apply &amp; Save Settings</button>
+        </div>
+      </form>
+    </section>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
