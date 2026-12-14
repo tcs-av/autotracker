@@ -47,11 +47,26 @@ const FLOAT_FIELDS = new Set([
   "target_lost_debounce_seconds",
   "scan_duration_seconds",
   "scan_speed_multiplier",
+  // Kalman filter parameters
+  "kalman_process_noise",
+  "kalman_measurement_noise",
+  "kalman_lead_sec",
+  "kalman_coast_sec",
+  // Lookahead framing parameters
+  "lookahead_x_gain",
+  "lookahead_max_offset",
+  // Slew-rate limiter parameters
+  "max_pan_accel",
+  "max_tilt_accel",
 ]);
 
 const BOOL_FIELDS = new Set([
   "enable_model_inference",
   "debug_encoder_tracking",
+  // Kalman filter, lookahead, and slew rate toggles
+  "kalman_enabled",
+  "lookahead_enabled",
+  "slew_rate_enabled",
 ]);
 
 function renderTrackingToggle(enabled) {

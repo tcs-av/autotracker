@@ -222,6 +222,56 @@
           </div>
         </fieldset>
 
+        <fieldset>
+          <legend>Motion Smoothing &amp; Framing</legend>
+          <div class="field-grid">
+            <label class="checkbox-label">
+              <input type="checkbox" name="kalman_enabled" />
+              <span>Enable Kalman Filter</span>
+            </label>
+            <label>
+              <span>Kalman Process Noise</span>
+              <input type="number" step="0.01" min="0.01" max="10" name="kalman_process_noise" />
+            </label>
+            <label>
+              <span>Kalman Measurement Noise</span>
+              <input type="number" step="0.01" min="0.01" max="1" name="kalman_measurement_noise" />
+            </label>
+            <label>
+              <span>Kalman Lead Time (s)</span>
+              <input type="number" step="0.01" min="0" max="1" name="kalman_lead_sec" />
+            </label>
+            <label>
+              <span>Kalman Coast Time (s)</span>
+              <input type="number" step="0.01" min="0.01" max="2" name="kalman_coast_sec" />
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" name="lookahead_enabled" />
+              <span>Enable Look-ahead Framing</span>
+            </label>
+            <label>
+              <span>Look-ahead X Gain</span>
+              <input type="number" step="0.01" min="0" max="1" name="lookahead_x_gain" />
+            </label>
+            <label>
+              <span>Look-ahead Max Offset</span>
+              <input type="number" step="0.01" min="0" max="0.5" name="lookahead_max_offset" />
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" name="slew_rate_enabled" />
+              <span>Enable Slew-rate Limiter</span>
+            </label>
+            <label>
+              <span>Max Pan Acceleration</span>
+              <input type="number" step="10" min="0" max="2000" name="max_pan_accel" />
+            </label>
+            <label>
+              <span>Max Tilt Acceleration</span>
+              <input type="number" step="10" min="0" max="2000" name="max_tilt_accel" />
+            </label>
+          </div>
+        </fieldset>
+
         <div class="form-actions">
           <button type="button" id="reloadConfigBtn" class="btn-secondary">Reload</button>
           <button type="submit" class="btn-primary">Apply &amp; Save Settings</button>

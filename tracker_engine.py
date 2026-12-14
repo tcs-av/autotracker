@@ -6,6 +6,7 @@ import collections
 import contextlib
 import copy
 import json
+import math
 import os
 import threading
 import time
@@ -59,6 +60,21 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "stop_latency_sec": 0.09,
     "hard_stop_margin_steps": 35,
     "debug_encoder_tracking": True,
+    # Kalman filter (motion smoothing)
+    "kalman_enabled": True,
+    "kalman_process_noise": 1.0,
+    "kalman_measurement_noise": 0.02,
+    "kalman_lead_sec": 0.10,
+    "kalman_coast_sec": 0.25,
+    # Look-ahead framing (velocity-based horizontal lead)
+    "lookahead_enabled": True,
+    "lookahead_x_gain": 0.15,
+    "lookahead_max_offset": 0.12,
+    "framing_offset_y": 0.0,
+    # Slew-rate limiter (smooth speed transitions)
+    "slew_rate_enabled": True,
+    "max_pan_accel": 800.0,
+    "max_tilt_accel": 400.0,
 }
 
 
@@ -119,6 +135,24 @@ def _coerce_config(raw: dict[str, Any]) -> dict[str, Any]:
     cfg["stop_latency_sec"] = max(0.0, float(cfg.get("stop_latency_sec", 0.09)))
     cfg["hard_stop_margin_steps"] = max(0, int(cfg.get("hard_stop_margin_steps", 35)))
     cfg["debug_encoder_tracking"] = bool(cfg.get("debug_encoder_tracking", True))
+
+    # Kalman filter parameters
+    cfg["kalman_enabled"] = bool(cfg.get("kalman_enabled", True))
+    cfg["kalman_process_noise"] = float(cfg.get("kalman_process_noise", 1.0))
+    cfg["kalman_measurement_noise"] = float(cfg.get("kalman_measurement_noise", 0.02))
+    cfg["kalman_lead_sec"] = float(cfg.get("kalman_lead_sec", 0.10))
+    cfg["kalman_coast_sec"] = float(cfg.get("kalman_coast_sec", 0.25))
+
+    # Look-ahead framing parameters
+    cfg["lookahead_enabled"] = bool(cfg.get("lookahead_enabled", True))
+    cfg["lookahead_x_gain"] = float(cfg.get("lookahead_x_gain", 0.15))
+    cfg["lookahead_max_offset"] = float(cfg.get("lookahead_max_offset", 0.12))
+    cfg["framing_offset_y"] = float(cfg.get("framing_offset_y", 0.0))
+
+    # Slew-rate limiter parameters
+    cfg["slew_rate_enabled"] = bool(cfg.get("slew_rate_enabled", True))
+    cfg["max_pan_accel"] = float(cfg.get("max_pan_accel", 800.0))
+    cfg["max_tilt_accel"] = float(cfg.get("max_tilt_accel", 400.0))
 
     return cfg
 
@@ -400,6 +434,161 @@ class ThreadedRTSPStream:
             self.cap = None
 
 
+def clamp(value: float, min_val: float, max_val: float) -> float:
+    """Clamps value to range [min_val, max_val]."""
+    if value < min_val:
+        return min_val
+    if value > max_val:
+        return max_val
+    return value
+
+
+class SlewRateLimiter:
+    """Smooths velocity commands with configurable acceleration and 2x faster deceleration toward zero."""
+
+    def __init__(self, max_accel: float = 800.0, dt: float = 1.0 / 30.0):
+        self._max_accel = max_accel
+        self._dt = dt
+        self._current_velocity = 0.0
+        self._direction = 0
+
+    def update(self, direction: int, desired_velocity: float) -> tuple[int, float]:
+        """
+        Updates the smoothed velocity with slew-rate limiting.
+
+        Args:
+            direction: Movement direction (0 for stop, ±1 for up/down/left/right)
+            desired_velocity: Raw computed velocity from PID controller
+
+        Returns:
+            Tuple of (smoothed_velocity, normalized_error_after_slew)
+        """
+        if desired_velocity == 0 or direction == 0:
+            # Decelerate 2x faster toward zero
+            max_decel = self._max_accel * self._dt * 2.0
+            self._current_velocity = max(-max_decel, min(max_decel, self._current_velocity - desired_velocity))
+            self._direction = 0
+        else:
+            # Normal acceleration limit
+            max_accel_step = self._max_accel * self._dt
+            target_velocity = self._direction * abs(desired_velocity)
+            self._current_velocity = max(
+                target_velocity - max_accel_step,
+                min(target_velocity + max_accel_step, self._current_velocity + desired_velocity)
+            )
+            self._direction = direction
+
+        return int(self._current_velocity), 0.0
+
+
+class KalmanTracker2D:
+    """
+    2D Kalman filter with constant-velocity model for smooth target tracking.
+
+    State vector: [x, y, vx, vy] in normalized screen coordinates (0.0 to 1.0)
+    Uses look-ahead framing for predictive horizontal positioning based on velocity.
+    """
+
+    def __init__(self, lead_sec: float = 0.10, coast_sec: float = 0.25):
+        self._lead_sec = lead_sec
+        self._coast_sec = coast_sec
+        self._initialized = False
+        self._dt = 1.0 / 30.0
+
+        # Initial state estimate (center of screen)
+        x, y = 0.5, 0.5
+        vx, vy = 0.0, 0.0
+
+        # State covariance matrix P (4x4 for [x, y, vx, vy])
+        self._P = np.eye(4) * 1.0
+        # Process noise Q (motion model uncertainty)
+        Q = np.diag([coast_sec**2] * 4) * 0.1
+
+        # Initial state vector [x, y, vx, vy]
+        self._state = np.array([[x], [y], [vx], [vy]], dtype=np.float64)
+        self._Q = Q
+
+    def reset(self) -> None:
+        """Resets the Kalman filter to initial state."""
+        x, y = 0.5, 0.5
+        vx, vy = 0.0, 0.0
+        self._state = np.array([[x], [y], [vx], [vy]], dtype=np.float64)
+        self._P = np.eye(4) * 1.0
+        self._initialized = False
+
+    def _transition_matrix(self, dt: float) -> np.ndarray:
+        """Builds the state transition matrix F for constant-velocity model."""
+        # State vector order: [x, y, vx, vy]
+        return np.array([
+            [1.0, 0.0,  dt, 0.0],
+            [0.0, 1.0,  0.0, dt],
+            [0.0, 0.0,  1.0, 0.0],
+            [0.0, 0.0,  0.0, 1.0],
+        ], dtype=np.float64)
+
+    def _measurement_matrix(self) -> np.ndarray:
+        """Builds the measurement matrix H (only x, y are measured)."""
+        return np.array([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+        ], dtype=np.float64)
+
+    def update(self, z_x: float, z_y: float, process_noise: float = 1.0) -> tuple[float, float, float]:
+        """
+        Updates Kalman filter state with a new measurement.
+
+        Args:
+            z_x: Normalized x position (0.0 to 1.0)
+            z_y: Normalized y position (0.0 to 1.0)
+            process_noise: Process noise value for measurement covariance
+
+        Returns:
+            Tuple of (updated_x, updated_y, predicted_x_at_lead_time)
+        """
+        # Predict step
+        F = self._transition_matrix(self._dt)
+        x_pred = F @ self._state
+        FtT = F.T @ F
+        self._P = FtT @ self._P @ FtT + self._Q
+        self._state = x_pred
+
+        # Measurement update
+        H = self._measurement_matrix()
+        z = np.array([[z_x], [z_y]], dtype=np.float64)
+
+        try:
+            R = np.diag([process_noise, process_noise])  # Simplified measurement noise
+            S = H @ self._P @ H.T + R
+            K = self._P @ H.T @ np.linalg.inv(S)
+
+            y = z - H @ self._state
+            self._state = self._state + K @ y
+            self._P = (np.eye(4) - K @ H) @ self._P
+            self._initialized = True
+        except Exception:
+            # If update fails, keep predicted state
+            pass
+
+        return self._state[0, 0], self._state[1, 0], self._state[2, 0]
+
+    def predict(self, lead_time: float) -> tuple[float, float, float]:
+        """
+        Predicts target position at future time.
+
+        Args:
+            lead_time: Time in seconds to look ahead
+
+        Returns:
+            Tuple of (predicted_x, predicted_y, velocity_at_prediction)
+        """
+        if not self._initialized:
+            return 0.5, 0.5, 0.0
+
+        F = self._transition_matrix(lead_time)
+        x_pred = F @ self._state
+        return x_pred[0, 0], x_pred[1, 0], self._state[2, 0]
+
+
 class InferenceWorker:
     """Runs exported ONNX/OpenVINO YOLO inference on CPU using only the freshest frame."""
 
@@ -581,6 +770,12 @@ class AutoTrackerEngine:
         # Tracking loop state reset flag (used when pausing/unpausing)
         self._reset_tracking_state_flag = False
 
+        # Kalman filter and slew-rate limiter state
+        self._kalman_tracker: Optional[KalmanTracker2D] = None
+        self._kalman_valid_detection = False
+        self._pan_slew: Optional[SlewRateLimiter] = None
+        self._tilt_slew: Optional[SlewRateLimiter] = None
+
     def _load_config_from_disk(self) -> dict[str, Any]:
         if self.config_path.exists():
             try:
@@ -695,6 +890,12 @@ class AutoTrackerEngine:
             self._reset_tracking_state_flag = True
             if self._xc_controller is not None:
                 self._xc_controller.force_pan_stop()
+            # Reset Kalman and limiters when tracking disabled
+            if cfg.get("kalman_enabled", True) and self._kalman_tracker is not None:
+                self._kalman_tracker.reset()
+            if cfg.get("slew_rate_enabled", True):
+                self._pan_slew = None
+                self._tilt_slew = None
         return cfg
 
     def get_config(self) -> dict[str, Any]:
@@ -714,6 +915,12 @@ class AutoTrackerEngine:
             self._reset_tracking_state_flag = True
             if self._xc_controller is not None:
                 self._xc_controller.force_pan_stop()
+            # Reset Kalman and limiters when tracking disabled
+            if new_cfg.get("kalman_enabled", True) and self._kalman_tracker is not None:
+                self._kalman_tracker.reset()
+            if new_cfg.get("slew_rate_enabled", True):
+                self._pan_slew = None
+                self._tilt_slew = None
 
         xc_keys = ("camera_ip", "xc_port", "xc_username", "xc_password", "encoder_poll_hz")
         if any(new_cfg[k] != prev_cfg[k] for k in xc_keys):
@@ -877,6 +1084,10 @@ class AutoTrackerEngine:
         scan_start_time: float,
         target_lost_since: Optional[float],
         now: float,
+        debug_raw_target_x: Optional[int] = None,
+        debug_raw_target_y: Optional[int] = None,
+        debug_kalman_target_x: Optional[int] = None,
+        debug_kalman_target_y: Optional[int] = None,
     ) -> np.ndarray:
         height, width = frame.shape[:2]
         screen_center_x = width // 2
@@ -892,6 +1103,14 @@ class AutoTrackerEngine:
             cv2.circle(annotated, (tx, ty), 8, (0, 0, 255), -1)
             cv2.line(annotated, (screen_center_x, screen_center_y), (tx, ty), (0, 255, 255), 2)
 
+        # Draw debug overlay points when stream viewers exist
+        if debug_raw_target_x is not None:
+            # Green dot for raw detection center
+            cv2.circle(annotated, (debug_raw_target_x, debug_raw_target_y), 4, (0, 255, 0), -1)
+        
+        if debug_kalman_target_x is not None and debug_kalman_target_y is not None:
+            # Cyan dot for Kalman predicted position
+            cv2.circle(annotated, (debug_kalman_target_x, debug_kalman_target_y), 5, (0, 255, 255), -1)
         cv2.rectangle(
             annotated,
             (screen_center_x - cfg["deadband_enter_x"], screen_center_y - cfg["deadband_enter_y"]),
@@ -944,6 +1163,12 @@ class AutoTrackerEngine:
         tilt_active = False
         latched_endstop_dir = 0
 
+        # Debug overlay tracking: store raw target and Kalman-predicted target separately
+        debug_raw_target_x: Optional[int] = None
+        debug_raw_target_y: Optional[int] = None
+        debug_kalman_target_x: Optional[int] = None
+        debug_kalman_target_y: Optional[int] = None
+
         prev_norm_error_x: Optional[float] = None
         prev_norm_error_y: Optional[float] = None
         last_processed_det_ts = 0.0
@@ -971,6 +1196,9 @@ class AutoTrackerEngine:
                 target_lost_since = None
                 in_scan_mode = False
                 target_lost_side = 0
+                # Reset debug overlay tracking variables
+                debug_raw_target_x = None
+                debug_kalman_target_x = None
 
             ret, frame = stream.read(wait=True) if stream is not None else (False, None)
             if not ret or frame is None:
@@ -1039,8 +1267,56 @@ class AutoTrackerEngine:
                     in_scan_mode = False
                     target_lost_side = 0
 
-                    error_x = target_x - screen_center_x
-                    error_y = target_y - screen_center_y
+                    # Initialize/reset Kalman tracker on first valid detection or config change
+                    kalman_enabled = cfg.get("kalman_enabled", True)
+                    if kalman_enabled:
+                        if self._kalman_tracker is None:
+                            lead_sec = cfg.get("kalman_lead_sec", 0.10)
+                            coast_sec = cfg.get("kalman_coast_sec", 0.25)
+                            process_noise = cfg.get("kalman_process_noise", 1.0)
+                            self._kalman_tracker = KalmanTracker2D(lead_sec=lead_sec, coast_sec=coast_sec)
+                            # Set process noise attribute for use in update
+                            object.__setattr__(self._kalman_tracker, "_process_noise", process_noise)
+                        else:
+                            # Reset Kalman if config changed to disable and re-enable
+                            if not kalman_enabled:
+                                self._kalman_tracker.reset()
+
+                    # Update Kalman tracker with normalized detection position
+                    kalman_target_x_norm = target_x / width if width > 0 else 0.5
+                    kalman_target_y_norm = target_y / height if height > 0 else 0.5
+                    
+                    if kalman_enabled and self._kalman_tracker is not None:
+                        kalman_pred_x, kalman_pred_y, vx_state = self._kalman_tracker.update(kalman_target_x_norm, kalman_target_y_norm)
+
+                        # Look-ahead framing: shift horizontal setpoint based on predicted velocity (vx)
+                        lookahead_enabled = cfg.get("lookahead_enabled", True)
+                        lookahead_x_gain = cfg.get("lookahead_x_gain", 0.15)
+                        lookahead_max_offset = cfg.get("lookahead_max_offset", 0.12)
+
+                        if lookahead_enabled:
+                            look_offset_x = vx_state * cfg["kalman_lead_sec"] * lookahead_x_gain
+                            look_offset_x = min(abs(look_offset_x), lookahead_max_offset)
+                            look_offset_x = look_offset_x if vx_state >= 0 else -look_offset_x
+                            kalman_target_x_norm = clamp(kalman_pred_x + look_offset_x, 0.01, 0.99)
+
+                        # Convert normalized Kalman target to pixel coordinates
+                        kalman_target_x_px = int(kalman_target_x_norm * screen_center_x)
+                        kalman_target_y_px = int(kalman_target_y_norm * screen_center_y)
+
+                        # Store debug tracking variables for overlay visualization
+                        debug_raw_target_x = target_x
+                        debug_raw_target_y = target_y
+                        debug_kalman_target_x = kalman_target_x_px
+                        debug_kalman_target_y = kalman_target_y_px
+                    else:
+                        debug_raw_target_x = None
+                        debug_kalman_target_x = None
+
+                    # Use raw target if Kalman not enabled or no prediction available
+                    error_x_px, error_y_px = (target_x - screen_center_x, target_y - screen_center_y) \
+                        if not kalman_enabled or self._kalman_tracker is None else \
+                        (kalman_target_x_px - screen_center_x, kalman_target_y_px - screen_center_y)
 
                     thresh_x = cfg["deadband_exit_x"] if pan_active else cfg["deadband_enter_x"]
                     thresh_y = cfg["deadband_exit_y"] if tilt_active else cfg["deadband_enter_y"]
@@ -1050,8 +1326,8 @@ class AutoTrackerEngine:
                     tilt_dir = 0x03
                     tilt_speed = 0
 
-                    if abs(error_x) > thresh_x:
-                        move_sign = 1 if error_x > 0 else -1
+                    if abs(error_x_px) > thresh_x:
+                        move_sign = 1 if error_x_px > 0 else -1
                         if latched_endstop_dir != 0 and move_sign != latched_endstop_dir:
                             latched_endstop_dir = 0
 
@@ -1063,7 +1339,7 @@ class AutoTrackerEngine:
                             pan_active = True
                             pan_dir = 0x02 if move_sign > 0 else 0x01
                             raw_pan_speed, norm_err_x = compute_axis_speed(
-                                error_px=error_x,
+                                error_px=error_x_px,
                                 half_span_px=screen_center_x,
                                 deadband_px=thresh_x,
                                 min_speed=cfg["min_pan_speed"],
@@ -1076,7 +1352,14 @@ class AutoTrackerEngine:
                             if is_new_detection:
                                 prev_norm_error_x = norm_err_x
 
-                            pan_speed, hit_limit = apply_hard_endstop(move_sign, raw_pan_speed, current_encoder, cfg)
+                            # Apply SlewRateLimiter for smooth speed transitions
+                            slew_enabled = cfg.get("slew_rate_enabled", True)
+                            max_pan_accel = cfg.get("max_pan_accel", 800.0)
+                            if slew_enabled and self._pan_slew is None:
+                                self._pan_slew = SlewRateLimiter(max_accel=max_pan_accel, dt=det_dt)
+                            pan_speed, _ = self._pan_slew.update(move_sign, raw_pan_speed)
+
+                            pan_speed, hit_limit = apply_hard_endstop(move_sign, pan_speed, current_encoder, cfg)
                             if hit_limit:
                                 latched_endstop_dir = move_sign
                                 pan_active = False
@@ -1087,11 +1370,11 @@ class AutoTrackerEngine:
                         pan_active = False
                         prev_norm_error_x = None
 
-                    if abs(error_y) > thresh_y:
+                    if abs(error_y_px) > thresh_y:
                         tilt_active = True
-                        tilt_dir = 0x02 if error_y > 0 else 0x01
-                        tilt_speed, norm_err_y = compute_axis_speed(
-                            error_px=error_y,
+                        tilt_dir = 0x02 if error_y_px > 0 else 0x01
+                        raw_tilt_speed, norm_err_y = compute_axis_speed(
+                            error_px=error_y_px,
                             half_span_px=screen_center_y,
                             deadband_px=thresh_y,
                             min_speed=cfg["min_tilt_speed"],
@@ -1103,6 +1386,18 @@ class AutoTrackerEngine:
                         )
                         if is_new_detection:
                             prev_norm_error_y = norm_err_y
+
+                        # Apply SlewRateLimiter for smooth speed transitions
+                        slew_enabled = cfg.get("slew_rate_enabled", True)
+                        max_tilt_accel = cfg.get("max_tilt_accel", 400.0)
+                        if slew_enabled and self._tilt_slew is None:
+                            self._tilt_slew = SlewRateLimiter(max_accel=max_tilt_accel, dt=det_dt)
+                        tilt_speed, _ = self._tilt_slew.update(tilt_dir, raw_tilt_speed)
+
+                        tilt_speed, hit_limit = apply_hard_endstop(tilt_dir, tilt_speed, current_encoder, cfg)
+                        if hit_limit:
+                            tilt_active = False
+                            xc.force_tilt_stop()
                     else:
                         tilt_active = False
                         prev_norm_error_y = None
@@ -1168,5 +1463,9 @@ class AutoTrackerEngine:
                     scan_start_time=scan_start_time,
                     target_lost_since=target_lost_since,
                     now=now,
+                    debug_raw_target_x=debug_raw_target_x,
+                    debug_raw_target_y=debug_raw_target_y,
+                    debug_kalman_target_x=debug_kalman_target_x,
+                    debug_kalman_target_y=debug_kalman_target_y,
                 )
                 self._publish_jpeg(annotated)
