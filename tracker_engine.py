@@ -478,6 +478,10 @@ class LatestFrameRTSPReader:
         self._last_new_frame_time: float = now
         self._frozen_threshold_sec = 2.5
         self._reconnect_delay_sec = 0.5
+        
+        # Event-driven frame retrieval
+        self._frame_event = threading.Event()
+        self._frame_seq = 0
 
         # Initialize capture
         self._init_capture()
@@ -546,6 +550,8 @@ class LatestFrameRTSPReader:
                         self._frame = frame
                         self._timestamp = time.monotonic()
                         self._last_new_frame_time = self._timestamp
+                        self._frame_seq += 1
+                        self._frame_event.set()
                 else:
                     # Failed to read, mark as disconnected but don't reconnect immediately
                     with self._lock:
@@ -553,41 +559,41 @@ class LatestFrameRTSPReader:
                             self._cap.release()
                             self._cap = None
 
-                time.sleep(0.016)  # ~60fps grab rate
-
             except Exception as exc:
                 print(f"[RTSP GRABBER] Error: {exc}")
                 time.sleep(0.1)
 
-    def get_latest_frame(self) -> tuple[Optional[np.ndarray], float]:
+    def get_latest_frame(self, last_seq: int = 0, timeout: float = 0.1) -> tuple[Optional[np.ndarray], float, int]:
         """
         Get the most recent frame without blocking.
 
+        Args:
+            last_seq: The sequence number of the last frame retrieved. If this matches _frame_seq,
+                     wait for a new frame.
+            timeout: Timeout in seconds to wait for a new frame when seq matches.
+
         Returns:
-            Tuple of (frame, timestamp) if new frame available,
-            or (None, last_timestamp) if no new frame since last call.
+            Tuple of (frame, timestamp, current_frame_seq) if new frame available,
+            or (None, timestamp, last_seq) if no new frame since last call.
         """
         with self._lock:
+            # If sequence matches, wait for new frame (only while grabber is running)
+            if not self._stopped and self._frame_seq == last_seq:
+                self._frame_event.wait(timeout=timeout)
+
             if self._frame is None:
-                return None, 0.0
+                return None, 0.0, last_seq
 
-            # Check if there's a newer frame than what we've seen
-            now = time.monotonic()
-            if (now - self._timestamp) < 0.016:  # Less than ~60ms since last update
-                return self._frame.copy(), self._timestamp
+            # Only return if there's a genuinely new frame (seq changed)
+            if self._frame_seq != last_seq:
+                return self._frame.copy(), self._timestamp, self._frame_seq
 
-            return self._frame.copy(), self._timestamp
-
-    @property
-    def connected(self) -> bool:
-        with self._lock:
-            if self._frame is None:
-                return False
-            return (time.monotonic() - self._timestamp) < 3.0
+        return None, self._timestamp, last_seq
 
     def stop(self) -> None:
         """Stop the grabber thread and release resources."""
         self._stopped = True
+        self._frame_event.set()  # Unblock any waiting readers
         with self._lock:
             if self._cap is not None:
                 self._cap.release()
@@ -595,6 +601,13 @@ class LatestFrameRTSPReader:
 
         if self._grabber_thread.is_alive():
             self._grabber_thread.join(timeout=1.0)
+
+    @property
+    def connected(self) -> bool:
+        with self._lock:
+            if self._frame is None:
+                return False
+            return (time.monotonic() - self._timestamp) < 3.0
 
 
 def clamp(value: float, min_val: float, max_val: float) -> float:
@@ -613,13 +626,12 @@ class SlewRateLimiter:
         self._max_accel = max_accel
         self._dt = dt
         self._current_velocity = 0.0
-        self._sign = 0
 
-    def update(self, signed_target_velocity: float, dt: float) -> float:
+    def reset(self) -> None:
+        """Resets the limiter to zero velocity."""
+        self._current_velocity = 0.0
         """
         Updates the smoothed velocity with slew-rate limiting.
-
-        Steps toward target at max_accel, decelerates 2x faster toward zero or when reversing sign.
 
         Args:
             signed_target_velocity: Desired signed velocity (can be positive, negative, or zero)
@@ -631,30 +643,20 @@ class SlewRateLimiter:
         # Clamp dt to prevent numerical instability
         dt = max(0.001, min(0.5, dt))
 
-        if abs(signed_target_velocity) < 1e-6 or self._sign == 0:
-            # Decelerate toward zero (2x faster) or initial state
-            max_change = 2.0 * self._max_accel * dt
-            new_velocity = max(-max_change, min(max_change, self._current_velocity))
-            if abs(new_velocity - self._current_velocity) < 1e-6:
-                self._current_velocity = 0.0
-                self._sign = 0
+        diff = signed_target_velocity - self._current_velocity
+        if abs(diff) < 1e-6:
+            self._current_velocity = signed_target_velocity
+            return self._current_velocity
+
+        decelerating = (
+            abs(signed_target_velocity) < abs(self._current_velocity)
+            or (signed_target_velocity * self._current_velocity < 0)
+        )
+        max_step = self._max_accel * dt * (2.0 if decelerating else 1.0)
+        if abs(diff) <= max_step:
+            self._current_velocity = signed_target_velocity
         else:
-            # Check if reversing sign or approaching zero from opposite direction
-            if (signed_target_velocity > 0 and self._sign < 0) or (signed_target_velocity < 0 and self._sign > 0):
-                # Reversing direction - decelerate 2x faster then accelerate
-                max_change = 2.0 * self._max_accel * dt
-            else:
-                # Moving toward target or zero in same direction
-                max_change = self._max_accel * dt
-
-            new_velocity = self._current_velocity + signed_target_velocity - self._current_velocity
-            if abs(new_velocity) < abs(self._current_velocity) * 0.99:  # Approaching from opposite
-                max_change = 2.0 * self._max_accel * dt
-
-            # Clamp by slew rate limit
-            self._current_velocity = max(-max_change, min(max_change, new_velocity))
-            self._sign = 1 if signed_target_velocity >= 0 else -1
-
+            self._current_velocity += max_step if diff > 0 else -max_step
         return self._current_velocity
 
     def reset(self) -> None:
@@ -735,9 +737,8 @@ class KalmanTracker2D:
         # Predict step with proper covariance propagation
         F = self._transition_matrix(dt)
         x_pred = F @ self._state
-        FtT = F.T @ F
         # Proper covariance prediction: P = F * P * F^T + Q * process_noise
-        self._P = FtT @ self._P @ FtT + self._Q * process_noise
+        self._P = F @ self._P @ F.T + self._Q * process_noise
         self._state = x_pred
 
         # Measurement update
@@ -1360,6 +1361,7 @@ class AutoTrackerEngine:
         prev_norm_error_x: Optional[float] = None
         prev_norm_error_y: Optional[float] = None
         last_processed_det_ts = 0.0
+        last_frame_mono = 0.0
 
         target_lost_since: Optional[float] = None
         last_detection_time: float = 0.0
@@ -1376,6 +1378,9 @@ class AutoTrackerEngine:
             worker = self._inference_worker
             model = self._model
 
+            # Track last frame sequence for event-driven retrieval
+            last_frame_seq = 0
+
             if self._reset_tracking_state_flag:
                 self._reset_tracking_state_flag = False
                 pan_active = False
@@ -1391,7 +1396,7 @@ class AutoTrackerEngine:
                 debug_kalman_target_x = None
 
             if rtsp_reader is not None:
-                frame, frame_ts = rtsp_reader.get_latest_frame()
+                frame, frame_ts, last_frame_seq = rtsp_reader.get_latest_frame(last_seq=last_frame_seq, timeout=0.1)
                 ret = frame is not None
             else:
                 ret, frame = False, None
@@ -1444,6 +1449,12 @@ class AutoTrackerEngine:
                 last_processed_det_ts = det_ts
 
             current_encoder = xc.get_cached_position()["pan"] if xc is not None else cfg["center_encoder"]
+
+            # Compute loop_dt for Kalman filter and SlewRateLimiter (time since last iteration)
+            now_mono = time.monotonic()
+            loop_dt = now_mono - last_frame_mono
+            last_frame_mono = now_mono
+            loop_dt = max(0.005, min(0.25, loop_dt))  # Clamp to reasonable range
 
             best_target, best_class = self._select_target(
                 latest_result,
