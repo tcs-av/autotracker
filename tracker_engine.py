@@ -19,6 +19,7 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|fflag
 import cv2
 import numpy as np
 import requests
+from requests.adapters import HTTPAdapter
 from requests.auth import HTTPDigestAuth
 from ultralytics import YOLO
 
@@ -190,6 +191,9 @@ class CanonXCController:
         self._last_err_log = 0.0
         self._stopped = False
 
+        self._min_cmd_interval = 0.04  # ~25 Hz minimum interval between non-stop commands
+        self._last_cmd_time = 0.0
+
         self._poll_interval = 1.0 / poll_hz if poll_hz > 0 else 0.033
 
         self._cmd_thread = threading.Thread(target=self._command_worker, name="xc-cmd", daemon=True)
@@ -203,6 +207,10 @@ class CanonXCController:
         session.headers.update({"User-Agent": "Python-XC-Client", "Connection": "keep-alive"})
         if self.username and self.password:
             session.auth = HTTPDigestAuth(self.username, self.password)
+        # Mount HTTPAdapter with connection pooling for both http and https
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4, max_retries=0)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
         return session
 
     @property
@@ -231,6 +239,15 @@ class CanonXCController:
                 if cmd_tuple == self._last_sent_cmd:
                     continue
 
+            now = time.monotonic()
+            # Safety bypass for stop commands: send immediately without rate limit
+            is_stop_only = params.get("c.1.pan") == "stop" and params.get("c.1.tilt") == "stop"
+            
+            if not is_stop_only and (now - self._last_cmd_time) < self._min_cmd_interval:
+                # Rate-limited: put command back in queue for later
+                self._cmd_queue.appendleft(params)
+                continue
+
             try:
                 resp = self._cmd_session.get(
                     f"{self.base_url}/control.cgi",
@@ -240,8 +257,12 @@ class CanonXCController:
                 if resp.ok:
                     with self._cmd_lock:
                         self._last_sent_cmd = cmd_tuple
+                self._last_cmd_time = now
             except requests.RequestException as exc:
                 self._log_error_throttled(f"[XC ERROR] Control request failed: {exc}")
+                # Stale socket recovery: close and rebuild session on error
+                self._cmd_session.close()
+                self._cmd_session = self._build_session()
 
     def _poll_encoder_loop(self) -> None:
         while not self._stopped:
@@ -449,11 +470,12 @@ class LatestFrameRTSPReader:
         self._frame: Optional[np.ndarray] = None
         self._timestamp: float = 0.0
         self._stopped = False
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._grabber_thread = threading.Thread(target=self._grabber_loop, name="rtsp-latest-frame", daemon=True)
 
-        # Frozen-frame detection
-        self._last_new_frame_time: float = 0.0
+        # Frozen-frame detection - initialize to current time so watchdog doesn't trigger on startup
+        now = time.monotonic()
+        self._last_new_frame_time: float = now
         self._frozen_threshold_sec = 2.5
         self._reconnect_delay_sec = 0.5
 
@@ -556,6 +578,13 @@ class LatestFrameRTSPReader:
 
             return self._frame.copy(), self._timestamp
 
+    @property
+    def connected(self) -> bool:
+        with self._lock:
+            if self._frame is None:
+                return False
+            return (time.monotonic() - self._timestamp) < 3.0
+
     def stop(self) -> None:
         """Stop the grabber thread and release resources."""
         self._stopped = True
@@ -584,35 +613,54 @@ class SlewRateLimiter:
         self._max_accel = max_accel
         self._dt = dt
         self._current_velocity = 0.0
-        self._direction = 0
+        self._sign = 0
 
-    def update(self, direction: int, desired_velocity: float) -> tuple[int, float]:
+    def update(self, signed_target_velocity: float, dt: float) -> float:
         """
         Updates the smoothed velocity with slew-rate limiting.
 
+        Steps toward target at max_accel, decelerates 2x faster toward zero or when reversing sign.
+
         Args:
-            direction: Movement direction (0 for stop, ±1 for up/down/left/right)
-            desired_velocity: Raw computed velocity from PID controller
+            signed_target_velocity: Desired signed velocity (can be positive, negative, or zero)
+            dt: Time step in seconds
 
         Returns:
-            Tuple of (smoothed_velocity, normalized_error_after_slew)
+            Smoothed velocity limited by slew rate
         """
-        if desired_velocity == 0 or direction == 0:
-            # Decelerate 2x faster toward zero
-            max_decel = self._max_accel * self._dt * 2.0
-            self._current_velocity = max(-max_decel, min(max_decel, self._current_velocity - desired_velocity))
-            self._direction = 0
-        else:
-            # Normal acceleration limit
-            max_accel_step = self._max_accel * self._dt
-            target_velocity = self._direction * abs(desired_velocity)
-            self._current_velocity = max(
-                target_velocity - max_accel_step,
-                min(target_velocity + max_accel_step, self._current_velocity + desired_velocity)
-            )
-            self._direction = direction
+        # Clamp dt to prevent numerical instability
+        dt = max(0.001, min(0.5, dt))
 
-        return int(self._current_velocity), 0.0
+        if abs(signed_target_velocity) < 1e-6 or self._sign == 0:
+            # Decelerate toward zero (2x faster) or initial state
+            max_change = 2.0 * self._max_accel * dt
+            new_velocity = max(-max_change, min(max_change, self._current_velocity))
+            if abs(new_velocity - self._current_velocity) < 1e-6:
+                self._current_velocity = 0.0
+                self._sign = 0
+        else:
+            # Check if reversing sign or approaching zero from opposite direction
+            if (signed_target_velocity > 0 and self._sign < 0) or (signed_target_velocity < 0 and self._sign > 0):
+                # Reversing direction - decelerate 2x faster then accelerate
+                max_change = 2.0 * self._max_accel * dt
+            else:
+                # Moving toward target or zero in same direction
+                max_change = self._max_accel * dt
+
+            new_velocity = self._current_velocity + signed_target_velocity - self._current_velocity
+            if abs(new_velocity) < abs(self._current_velocity) * 0.99:  # Approaching from opposite
+                max_change = 2.0 * self._max_accel * dt
+
+            # Clamp by slew rate limit
+            self._current_velocity = max(-max_change, min(max_change, new_velocity))
+            self._sign = 1 if signed_target_velocity >= 0 else -1
+
+        return self._current_velocity
+
+    def reset(self) -> None:
+        """Resets the limiter to zero velocity."""
+        self._current_velocity = 0.0
+        self._sign = 0
 
 
 class KalmanTracker2D:
@@ -667,31 +715,37 @@ class KalmanTracker2D:
             [0.0, 1.0, 0.0, 0.0],
         ], dtype=np.float64)
 
-    def update(self, z_x: float, z_y: float, process_noise: float = 1.0) -> tuple[float, float, float]:
+    def update(self, z_x: float, z_y: float, dt: float, process_noise: float = 1.0, measurement_noise: float = 0.02) -> tuple[float, float, float]:
         """
         Updates Kalman filter state with a new measurement.
 
         Args:
             z_x: Normalized x position (0.0 to 1.0)
             z_y: Normalized y position (0.0 to 1.0)
-            process_noise: Process noise value for measurement covariance
+            dt: Time delta since last update
+            process_noise: Process noise scaling factor
+            measurement_noise: Measurement noise covariance diagonal value
 
         Returns:
             Tuple of (updated_x, updated_y, predicted_x_at_lead_time)
         """
-        # Predict step
-        F = self._transition_matrix(self._dt)
+        # Clamp dt to prevent numerical instability
+        dt = max(0.005, min(0.25, dt))
+
+        # Predict step with proper covariance propagation
+        F = self._transition_matrix(dt)
         x_pred = F @ self._state
         FtT = F.T @ F
-        self._P = FtT @ self._P @ FtT + self._Q
+        # Proper covariance prediction: P = F * P * F^T + Q * process_noise
+        self._P = FtT @ self._P @ FtT + self._Q * process_noise
         self._state = x_pred
 
         # Measurement update
         H = self._measurement_matrix()
         z = np.array([[z_x], [z_y]], dtype=np.float64)
+        R = np.diag([measurement_noise, measurement_noise])  # Proper measurement noise matrix
 
         try:
-            R = np.diag([process_noise, process_noise])  # Simplified measurement noise
             S = H @ self._P @ H.T + R
             K = self._P @ H.T @ np.linalg.inv(S)
 
@@ -1117,11 +1171,11 @@ class AutoTrackerEngine:
         with self._config_lock:
             cfg = copy.deepcopy(self._config)
 
-        stream = self._stream
+        rtsp_reader = self._rtsp_reader
         xc = self._xc_controller
         worker = self._inference_worker
 
-        rtsp_connected = bool(stream is not None and stream.connected)
+        rtsp_connected = bool(rtsp_reader is not None and rtsp_reader.connected)
         xc_connected = bool(xc is not None and xc.connected)
         enc = xc.get_cached_position() if xc is not None else {"pan": cfg["center_encoder"], "tilt": 0, "zoom": 0}
         _, _, inf_ms = worker.get_latest() if worker is not None else (None, 0.0, 0.0)
@@ -1308,6 +1362,7 @@ class AutoTrackerEngine:
         last_processed_det_ts = 0.0
 
         target_lost_since: Optional[float] = None
+        last_detection_time: float = 0.0
         in_scan_mode = False
         scan_start_time = 0.0
         last_disconnected_frame_ts = 0.0
@@ -1328,6 +1383,7 @@ class AutoTrackerEngine:
                 prev_norm_error_x = None
                 prev_norm_error_y = None
                 target_lost_since = None
+                last_detection_time = 0.0
                 in_scan_mode = False
                 target_lost_side = 0
                 # Reset debug overlay tracking variables
@@ -1397,6 +1453,10 @@ class AutoTrackerEngine:
                 target_last_y,
             )
 
+            # Track last detection time for Kalman coasting when target is lost
+            if best_target is not None:
+                last_detection_time = now
+
             if cfg["tracking_enabled"] and xc is not None:
                 if best_target is not None:
                     target_x, target_y = best_target
@@ -1424,8 +1484,31 @@ class AutoTrackerEngine:
                     kalman_target_x_norm = target_x / width if width > 0 else 0.5
                     kalman_target_y_norm = target_y / height if height > 0 else 0.5
                     
+                    # Apply framing offset for vertical centering adjustment
+                    framing_offset_y = cfg.get("framing_offset_y", 0.0)
+                    kalman_target_y_norm = clamp(kalman_target_y_norm + framing_offset_y, 0.01, 0.99)
+                    
+                    debug_kalman_target_y: Optional[int] = None
+
                     if kalman_enabled and self._kalman_tracker is not None:
-                        kalman_pred_x, kalman_pred_y, vx_state = self._kalman_tracker.update(kalman_target_x_norm, kalman_target_y_norm)
+                        # Coasting mode: use predict() when target lost, update() when target present
+                        kalman_coast_sec = cfg.get("kalman_coast_sec", 0.25)
+                        
+                        if best_target is None and kalman_enabled and self._kalman_tracker._initialized:
+                            elapsed = now - last_detection_time
+                            coasting_duration = max(0.0, kalman_coast_sec - elapsed)
+                            
+                            # Coasting: predict forward without new measurements
+                            if coasting_duration > 0.0:
+                                _, _, vx_state = self._kalman_tracker.predict(cfg.get("kalman_lead_sec", 0.10))
+                                debug_kalman_target_x = int((self._kalman_tracker._state[0, 0] * width))
+                                debug_kalman_target_y = int((self._kalman_tracker._state[1, 0] * height))
+                            else:
+                                # Not coasting yet, do normal update with measurement
+                                kalman_pred_x, kalman_pred_y, vx_state = self._kalman_tracker.update(kalman_target_x_norm, kalman_target_y_norm)
+                        else:
+                            # Normal operation with target present
+                            kalman_pred_x, kalman_pred_y, vx_state = self._kalman_tracker.update(kalman_target_x_norm, kalman_target_y_norm)
 
                         # Look-ahead framing: shift horizontal setpoint based on predicted velocity (vx)
                         lookahead_enabled = cfg.get("lookahead_enabled", True)
@@ -1438,9 +1521,9 @@ class AutoTrackerEngine:
                             look_offset_x = look_offset_x if vx_state >= 0 else -look_offset_x
                             kalman_target_x_norm = clamp(kalman_pred_x + look_offset_x, 0.01, 0.99)
 
-                        # Convert normalized Kalman target to pixel coordinates
-                        kalman_target_x_px = int(kalman_target_x_norm * screen_center_x)
-                        kalman_target_y_px = int(kalman_target_y_norm * screen_center_y)
+                        # Convert normalized Kalman target to pixel coordinates (use full width/height, not screen_center)
+                        kalman_target_x_px = int(kalman_target_x_norm * width)
+                        kalman_target_y_px = int(kalman_target_y_norm * height)
 
                         # Store debug tracking variables for overlay visualization
                         debug_raw_target_x = target_x
@@ -1495,7 +1578,7 @@ class AutoTrackerEngine:
                             max_pan_accel = cfg.get("max_pan_accel", 800.0)
                             if slew_enabled and self._pan_slew is None:
                                 self._pan_slew = SlewRateLimiter(max_accel=max_pan_accel, dt=det_dt)
-                            pan_speed, _ = self._pan_slew.update(move_sign, raw_pan_speed)
+                            pan_speed = self._pan_slew.update(move_sign * raw_pan_speed, det_dt) if slew_enabled else int(raw_pan_speed)
 
                             pan_speed, hit_limit = apply_hard_endstop(move_sign, pan_speed, current_encoder, cfg)
                             if hit_limit:
@@ -1530,12 +1613,12 @@ class AutoTrackerEngine:
                         max_tilt_accel = cfg.get("max_tilt_accel", 400.0)
                         if slew_enabled and self._tilt_slew is None:
                             self._tilt_slew = SlewRateLimiter(max_accel=max_tilt_accel, dt=det_dt)
-                        tilt_speed, _ = self._tilt_slew.update(tilt_dir, raw_tilt_speed)
+                        tilt_speed = self._tilt_slew.update(tilt_dir * raw_tilt_speed, det_dt) if slew_enabled else int(raw_tilt_speed)
 
                         tilt_speed, hit_limit = apply_hard_endstop(tilt_dir, tilt_speed, current_encoder, cfg)
                         if hit_limit:
                             tilt_active = False
-                            xc.force_tilt_stop()
+                            xc.stop()
                     else:
                         tilt_active = False
                         prev_norm_error_y = None
