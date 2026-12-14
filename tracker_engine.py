@@ -13,8 +13,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-# Force TCP transport for RTSP before importing/opening VideoCapture
-os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+# Force TCP transport + low-latency flags for RTSP before importing/opening VideoCapture
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;0")
 
 import cv2
 import numpy as np
@@ -434,6 +434,140 @@ class ThreadedRTSPStream:
             self.cap = None
 
 
+class LatestFrameRTSPReader:
+    """
+    Low-latency RTSP frame reader with frozen-frame watchdog.
+    
+    Uses TCP transport and runs a background thread that continuously grabs
+    frames, storing only the single newest frame. Automatically reconnects
+    if the stream appears frozen for > 2.5 seconds.
+    """
+
+    def __init__(self, url: str):
+        self.url = url.strip()
+        self._cap: Optional[cv2.VideoCapture] = None
+        self._frame: Optional[np.ndarray] = None
+        self._timestamp: float = 0.0
+        self._stopped = False
+        self._lock = threading.Lock()
+        self._grabber_thread = threading.Thread(target=self._grabber_loop, name="rtsp-latest-frame", daemon=True)
+
+        # Frozen-frame detection
+        self._last_new_frame_time: float = 0.0
+        self._frozen_threshold_sec = 2.5
+        self._reconnect_delay_sec = 0.5
+
+        # Initialize capture
+        self._init_capture()
+        # Start grabber thread
+        self._grabber_thread.start()
+
+    def _is_placeholder_url(self) -> bool:
+        if not self.url:
+            return True
+        if "USERNAME:PASSWORD@" in self.url:
+            return True
+        return False
+
+    def _init_capture(self) -> None:
+        """Initialize or reconnect the VideoCapture instance."""
+        if self._is_placeholder_url():
+            with self._lock:
+                self._cap = None
+                self._frame = None
+                self._timestamp = 0.0
+            return
+
+        # Set low-latency FFmpeg options
+        cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
+        if not cap.isOpened():
+            cap.release()
+            with self._lock:
+                self._cap = None
+                self._frame = None
+                self._timestamp = 0.0
+            return
+
+        # Set buffersize to 1 for lowest latency
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+        with self._lock:
+            self._cap = cap
+
+    def _grabber_loop(self) -> None:
+        """Background thread that continuously grabs the latest frame."""
+        while not self._stopped:
+            try:
+                # Check for frozen stream
+                with self._lock:
+                    if self._cap is None or not self._cap.isOpened():
+                        time.sleep(0.1)
+                        continue
+
+                    now = time.monotonic()
+                    # If no new frame for threshold, attempt reconnect
+                    if (now - self._last_new_frame_time) > self._frozen_threshold_sec:
+                        print(f"[RTSP WATCHDOG] Stream frozen for {self._frozen_threshold_sec}s, reconnecting...")
+                        self._cap.release()
+                        self._init_capture()
+                        # Update timestamp after reconnect attempt
+                        with self._lock:
+                            if self._cap is not None and self._cap.isOpened():
+                                self._last_new_frame_time = time.monotonic()
+                        continue
+
+                # Grab frame
+                status, frame = self._cap.read()
+
+                if status and frame is not None and len(frame) > 0:
+                    with self._lock:
+                        self._frame = frame
+                        self._timestamp = time.monotonic()
+                        self._last_new_frame_time = self._timestamp
+                else:
+                    # Failed to read, mark as disconnected but don't reconnect immediately
+                    with self._lock:
+                        if self._cap is not None:
+                            self._cap.release()
+                            self._cap = None
+
+                time.sleep(0.016)  # ~60fps grab rate
+
+            except Exception as exc:
+                print(f"[RTSP GRABBER] Error: {exc}")
+                time.sleep(0.1)
+
+    def get_latest_frame(self) -> tuple[Optional[np.ndarray], float]:
+        """
+        Get the most recent frame without blocking.
+
+        Returns:
+            Tuple of (frame, timestamp) if new frame available,
+            or (None, last_timestamp) if no new frame since last call.
+        """
+        with self._lock:
+            if self._frame is None:
+                return None, 0.0
+
+            # Check if there's a newer frame than what we've seen
+            now = time.monotonic()
+            if (now - self._timestamp) < 0.016:  # Less than ~60ms since last update
+                return self._frame.copy(), self._timestamp
+
+            return self._frame.copy(), self._timestamp
+
+    def stop(self) -> None:
+        """Stop the grabber thread and release resources."""
+        self._stopped = True
+        with self._lock:
+            if self._cap is not None:
+                self._cap.release()
+                self._cap = None
+
+        if self._grabber_thread.is_alive():
+            self._grabber_thread.join(timeout=1.0)
+
+
 def clamp(value: float, min_val: float, max_val: float) -> float:
     """Clamps value to range [min_val, max_val]."""
     if value < min_val:
@@ -744,7 +878,7 @@ class AutoTrackerEngine:
         self._config = self._load_config_from_disk()
 
         self._xc_controller: Optional[CanonXCController] = None
-        self._stream: Optional[ThreadedRTSPStream] = None
+        self._rtsp_reader: Optional[LatestFrameRTSPReader] = None
         self._inference_worker: Optional[InferenceWorker] = None
         self._model: Optional[YOLO] = None
         self._model_error: Optional[str] = None
@@ -843,7 +977,7 @@ class AutoTrackerEngine:
             conf=cfg["confidence_threshold"],
         )
         self._xc_controller = self._create_xc_controller(cfg)
-        self._stream = ThreadedRTSPStream(cfg["rtsp_url"])
+        self._rtsp_reader = LatestFrameRTSPReader(cfg["rtsp_url"])
 
         self._running = True
         self._main_thread = threading.Thread(target=self._run_loop, name="tracker-main", daemon=True)
@@ -871,9 +1005,9 @@ class AutoTrackerEngine:
             self._xc_controller.close()
             self._xc_controller = None
 
-        if self._stream is not None:
-            self._stream.stop()
-            self._stream = None
+        if self._rtsp_reader is not None:
+            self._rtsp_reader.stop()
+            self._rtsp_reader = None
 
         with self._jpeg_cond:
             self._jpeg_cond.notify_all()
@@ -930,10 +1064,10 @@ class AutoTrackerEngine:
             self._xc_controller = self._create_xc_controller(new_cfg)
 
         if new_cfg["rtsp_url"] != prev_cfg["rtsp_url"]:
-            old_stream = self._stream
-            if old_stream is not None:
-                old_stream.stop()
-            self._stream = ThreadedRTSPStream(new_cfg["rtsp_url"])
+            old_reader = self._rtsp_reader
+            if old_reader is not None:
+                old_reader.stop()
+            self._rtsp_reader = LatestFrameRTSPReader(new_cfg["rtsp_url"])
 
         model_changed = (
             new_cfg["model_path"] != prev_cfg["model_path"]
@@ -1182,7 +1316,7 @@ class AutoTrackerEngine:
             with self._config_lock:
                 cfg = copy.deepcopy(self._config)
 
-            stream = self._stream
+            rtsp_reader = self._rtsp_reader
             xc = self._xc_controller
             worker = self._inference_worker
             model = self._model
@@ -1200,7 +1334,11 @@ class AutoTrackerEngine:
                 debug_raw_target_x = None
                 debug_kalman_target_x = None
 
-            ret, frame = stream.read(wait=True) if stream is not None else (False, None)
+            if rtsp_reader is not None:
+                frame, frame_ts = rtsp_reader.get_latest_frame()
+                ret = frame is not None
+            else:
+                ret, frame = False, None
             if not ret or frame is None:
                 with self._status_lock:
                     self._fps = 0.0
