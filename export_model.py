@@ -88,8 +88,7 @@ def export_openvino_variant(pt_path: Path, imgsz: int, int8: bool = False, data:
     exported_dir = Path(model.export(**export_kwargs))
     
     # Rename to unique sibling directory
-    target_name = f"{pt_path.stem}_openvino_{'int8' if int8 else 'fp32'}_{imgsz}"
-    target_dir = BASE_DIR / f"{target_name}.ov"
+    target_dir = BASE_DIR / f"{pt_path.stem}_{'int8' if int8 else 'fp32'}_{imgsz}_openvino_model"
     
     # If target exists and differs from exported, remove it before moving
     if target_dir.exists() and str(exported_dir) != str(target_dir):
