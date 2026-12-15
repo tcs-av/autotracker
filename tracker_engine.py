@@ -470,7 +470,7 @@ class LatestFrameRTSPReader:
         self._frame: Optional[np.ndarray] = None
         self._timestamp: float = 0.0
         self._stopped = False
-        self._lock = threading.RLock()
+        self._cond = threading.Condition()
         self._grabber_thread = threading.Thread(target=self._grabber_loop, name="rtsp-latest-frame", daemon=True)
 
         # Frozen-frame detection - initialize to current time so watchdog doesn't trigger on startup
@@ -478,9 +478,6 @@ class LatestFrameRTSPReader:
         self._last_new_frame_time: float = now
         self._frozen_threshold_sec = 2.5
         self._reconnect_delay_sec = 0.5
-        
-        # Event-driven frame retrieval
-        self._frame_event = threading.Event()
         self._frame_seq = 0
 
         # Initialize capture
@@ -498,7 +495,7 @@ class LatestFrameRTSPReader:
     def _init_capture(self) -> None:
         """Initialize or reconnect the VideoCapture instance."""
         if self._is_placeholder_url():
-            with self._lock:
+            with self._cond:
                 self._cap = None
                 self._frame = None
                 self._timestamp = 0.0
@@ -508,7 +505,7 @@ class LatestFrameRTSPReader:
         cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
         if not cap.isOpened():
             cap.release()
-            with self._lock:
+            with self._cond:
                 self._cap = None
                 self._frame = None
                 self._timestamp = 0.0
@@ -517,84 +514,72 @@ class LatestFrameRTSPReader:
         # Set buffersize to 1 for lowest latency
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-        with self._lock:
+        with self._cond:
             self._cap = cap
 
     def _grabber_loop(self) -> None:
         """Background thread that continuously grabs the latest frame."""
         while not self._stopped:
             try:
-                # Check for frozen stream
-                with self._lock:
-                    if self._cap is None or not self._cap.isOpened():
-                        time.sleep(0.1)
-                        continue
+                with self._cond:
+                    cap = self._cap
+                if cap is None or not cap.isOpened():
+                    time.sleep(0.5)
+                    self._init_capture()
+                    with self._cond:
+                        if self._cap is not None and self._cap.isOpened():
+                            self._last_new_frame_time = time.monotonic()
+                    continue
 
-                    now = time.monotonic()
-                    # If no new frame for threshold, attempt reconnect
-                    if (now - self._last_new_frame_time) > self._frozen_threshold_sec:
-                        print(f"[RTSP WATCHDOG] Stream frozen for {self._frozen_threshold_sec}s, reconnecting...")
-                        self._cap.release()
-                        self._init_capture()
-                        # Update timestamp after reconnect attempt
-                        with self._lock:
-                            if self._cap is not None and self._cap.isOpened():
-                                self._last_new_frame_time = time.monotonic()
-                        continue
+                now = time.monotonic()
+                if (now - self._last_new_frame_time) > self._frozen_threshold_sec:
+                    print(f"[RTSP WATCHDOG] Stream frozen for {self._frozen_threshold_sec}s, reconnecting...")
+                    cap.release()
+                    self._init_capture()
+                    with self._cond:
+                        if self._cap is not None and self._cap.isOpened():
+                            self._last_new_frame_time = time.monotonic()
+                    continue
 
-                # Grab frame
-                status, frame = self._cap.read()
+                status, frame = cap.read()
 
                 if status and frame is not None and len(frame) > 0:
-                    with self._lock:
+                    with self._cond:
                         self._frame = frame
                         self._timestamp = time.monotonic()
                         self._last_new_frame_time = self._timestamp
                         self._frame_seq += 1
-                        self._frame_event.set()
+                        self._cond.notify_all()
                 else:
-                    # Failed to read, mark as disconnected but don't reconnect immediately
-                    with self._lock:
+                    with self._cond:
                         if self._cap is not None:
                             self._cap.release()
                             self._cap = None
+                    time.sleep(0.1)
 
             except Exception as exc:
                 print(f"[RTSP GRABBER] Error: {exc}")
                 time.sleep(0.1)
 
     def get_latest_frame(self, last_seq: int = 0, timeout: float = 0.1) -> tuple[Optional[np.ndarray], float, int]:
-        """
-        Get the most recent frame without blocking.
-
-        Args:
-            last_seq: The sequence number of the last frame retrieved. If this matches _frame_seq,
-                     wait for a new frame.
-            timeout: Timeout in seconds to wait for a new frame when seq matches.
-
-        Returns:
-            Tuple of (frame, timestamp, current_frame_seq) if new frame available,
-            or (None, timestamp, last_seq) if no new frame since last call.
-        """
-        with self._lock:
-            # If sequence matches, wait for new frame (only while grabber is running)
-            if not self._stopped and self._frame_seq == last_seq:
-                self._frame_event.wait(timeout=timeout)
+        """Get the most recent frame, waiting up to timeout if sequence matches."""
+        with self._cond:
+            if not self._stopped and (self._frame is None or self._frame_seq == last_seq):
+                self._cond.wait(timeout=timeout)
 
             if self._frame is None:
                 return None, 0.0, last_seq
 
-            # Only return if there's a genuinely new frame (seq changed)
             if self._frame_seq != last_seq:
                 return self._frame.copy(), self._timestamp, self._frame_seq
 
-        return None, self._timestamp, last_seq
+            return None, self._timestamp, last_seq
 
     def stop(self) -> None:
         """Stop the grabber thread and release resources."""
         self._stopped = True
-        self._frame_event.set()  # Unblock any waiting readers
-        with self._lock:
+        with self._cond:
+            self._cond.notify_all()
             if self._cap is not None:
                 self._cap.release()
                 self._cap = None
@@ -604,7 +589,7 @@ class LatestFrameRTSPReader:
 
     @property
     def connected(self) -> bool:
-        with self._lock:
+        with self._cond:
             if self._frame is None:
                 return False
             return (time.monotonic() - self._timestamp) < 3.0
@@ -627,9 +612,7 @@ class SlewRateLimiter:
         self._dt = dt
         self._current_velocity = 0.0
 
-    def reset(self) -> None:
-        """Resets the limiter to zero velocity."""
-        self._current_velocity = 0.0
+    def update(self, signed_target_velocity: float, dt: float) -> float:
         """
         Updates the smoothed velocity with slew-rate limiting.
 
@@ -662,7 +645,6 @@ class SlewRateLimiter:
     def reset(self) -> None:
         """Resets the limiter to zero velocity."""
         self._current_velocity = 0.0
-        self._sign = 0
 
 
 class KalmanTracker2D:
@@ -1212,7 +1194,11 @@ class AutoTrackerEngine:
         }
 
     def _publish_jpeg(self, frame: np.ndarray) -> None:
-        ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        h, w = frame.shape[:2]
+        if w > 960:
+            scale = 960.0 / w
+            frame = cv2.resize(frame, (960, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+        ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
         if ok:
             data = encoded.tobytes()
             with self._jpeg_cond:
@@ -1368,6 +1354,8 @@ class AutoTrackerEngine:
         in_scan_mode = False
         scan_start_time = 0.0
         last_disconnected_frame_ts = 0.0
+        last_frame_seq = 0
+        last_preview_ts = 0.0
 
         while self._running and not self._stop_event.is_set():
             with self._config_lock:
@@ -1377,9 +1365,6 @@ class AutoTrackerEngine:
             xc = self._xc_controller
             worker = self._inference_worker
             model = self._model
-
-            # Track last frame sequence for event-driven retrieval
-            last_frame_seq = 0
 
             if self._reset_tracking_state_flag:
                 self._reset_tracking_state_flag = False
@@ -1469,221 +1454,212 @@ class AutoTrackerEngine:
                 last_detection_time = now
 
             if cfg["tracking_enabled"] and xc is not None:
-                if best_target is not None:
-                    target_x, target_y = best_target
-                    target_last_x, target_last_y = target_x, target_y
-                    target_lost_since = None
-                    in_scan_mode = False
-                    target_lost_side = 0
+                try:
+                    if best_target is not None:
+                        target_x, target_y = best_target
+                        target_last_x, target_last_y = target_x, target_y
+                        target_lost_since = None
+                        in_scan_mode = False
+                        target_lost_side = 0
 
-                    # Initialize/reset Kalman tracker on first valid detection or config change
-                    kalman_enabled = cfg.get("kalman_enabled", True)
-                    if kalman_enabled:
-                        if self._kalman_tracker is None:
+                        # Initialize/reset Kalman tracker on first valid detection or config change
+                        kalman_enabled = cfg.get("kalman_enabled", True)
+                        if kalman_enabled and self._kalman_tracker is None:
                             lead_sec = cfg.get("kalman_lead_sec", 0.10)
                             coast_sec = cfg.get("kalman_coast_sec", 0.25)
                             process_noise = cfg.get("kalman_process_noise", 1.0)
                             self._kalman_tracker = KalmanTracker2D(lead_sec=lead_sec, coast_sec=coast_sec)
-                            # Set process noise attribute for use in update
                             object.__setattr__(self._kalman_tracker, "_process_noise", process_noise)
-                        else:
-                            # Reset Kalman if config changed to disable and re-enable
-                            if not kalman_enabled:
-                                self._kalman_tracker.reset()
 
-                    # Update Kalman tracker with normalized detection position
-                    kalman_target_x_norm = target_x / width if width > 0 else 0.5
-                    kalman_target_y_norm = target_y / height if height > 0 else 0.5
-                    
-                    # Apply framing offset for vertical centering adjustment
-                    framing_offset_y = cfg.get("framing_offset_y", 0.0)
-                    kalman_target_y_norm = clamp(kalman_target_y_norm + framing_offset_y, 0.01, 0.99)
-                    
-                    debug_kalman_target_y: Optional[int] = None
+                        # Update Kalman tracker with normalized detection position
+                        kalman_target_x_norm = target_x / width if width > 0 else 0.5
+                        kalman_target_y_norm = target_y / height if height > 0 else 0.5
 
-                    if kalman_enabled and self._kalman_tracker is not None:
-                        # Coasting mode: use predict() when target lost, update() when target present
-                        kalman_coast_sec = cfg.get("kalman_coast_sec", 0.25)
-                        
-                        if best_target is None and kalman_enabled and self._kalman_tracker._initialized:
-                            elapsed = now - last_detection_time
-                            coasting_duration = max(0.0, kalman_coast_sec - elapsed)
-                            
-                            # Coasting: predict forward without new measurements
-                            if coasting_duration > 0.0:
-                                _, _, vx_state = self._kalman_tracker.predict(cfg.get("kalman_lead_sec", 0.10))
-                                debug_kalman_target_x = int((self._kalman_tracker._state[0, 0] * width))
-                                debug_kalman_target_y = int((self._kalman_tracker._state[1, 0] * height))
+                        # Apply framing offset for vertical centering adjustment
+                        framing_offset_y = cfg.get("framing_offset_y", 0.0)
+                        kalman_target_y_norm = clamp(kalman_target_y_norm + framing_offset_y, 0.01, 0.99)
+
+                        if kalman_enabled and self._kalman_tracker is not None:
+                            kalman_pred_x, kalman_pred_y, vx_state = self._kalman_tracker.update(
+                                kalman_target_x_norm,
+                                kalman_target_y_norm,
+                                dt=loop_dt,
+                            )
+
+                            # Look-ahead framing: shift horizontal setpoint based on predicted velocity (vx)
+                            lookahead_enabled = cfg.get("lookahead_enabled", True)
+                            lookahead_x_gain = cfg.get("lookahead_x_gain", 0.15)
+                            lookahead_max_offset = cfg.get("lookahead_max_offset", 0.12)
+
+                            if lookahead_enabled:
+                                look_offset_x = vx_state * cfg.get("kalman_lead_sec", 0.10) * lookahead_x_gain
+                                look_offset_x = min(abs(look_offset_x), lookahead_max_offset)
+                                look_offset_x = look_offset_x if vx_state >= 0 else -look_offset_x
+                                kalman_target_x_norm = clamp(kalman_pred_x + look_offset_x, 0.01, 0.99)
                             else:
-                                # Not coasting yet, do normal update with measurement
-                                kalman_pred_x, kalman_pred_y, vx_state = self._kalman_tracker.update(kalman_target_x_norm, kalman_target_y_norm)
+                                kalman_target_x_norm = clamp(kalman_pred_x, 0.01, 0.99)
+
+                            kalman_target_x_px = int(kalman_target_x_norm * width)
+                            kalman_target_y_px = int(clamp(kalman_pred_y + framing_offset_y, 0.01, 0.99) * height)
+
+                            debug_raw_target_x = target_x
+                            debug_raw_target_y = target_y
+                            debug_kalman_target_x = kalman_target_x_px
+                            debug_kalman_target_y = kalman_target_y_px
                         else:
-                            # Normal operation with target present
-                            kalman_pred_x, kalman_pred_y, vx_state = self._kalman_tracker.update(kalman_target_x_norm, kalman_target_y_norm)
+                            kalman_target_x_px = target_x
+                            kalman_target_y_px = target_y
+                            debug_raw_target_x = None
+                            debug_kalman_target_x = None
+                            debug_kalman_target_y = None
 
-                        # Look-ahead framing: shift horizontal setpoint based on predicted velocity (vx)
-                        lookahead_enabled = cfg.get("lookahead_enabled", True)
-                        lookahead_x_gain = cfg.get("lookahead_x_gain", 0.15)
-                        lookahead_max_offset = cfg.get("lookahead_max_offset", 0.12)
+                        error_x_px, error_y_px = (
+                            (target_x - screen_center_x, target_y - screen_center_y)
+                            if not kalman_enabled or self._kalman_tracker is None
+                            else (kalman_target_x_px - screen_center_x, kalman_target_y_px - screen_center_y)
+                        )
 
-                        if lookahead_enabled:
-                            look_offset_x = vx_state * cfg["kalman_lead_sec"] * lookahead_x_gain
-                            look_offset_x = min(abs(look_offset_x), lookahead_max_offset)
-                            look_offset_x = look_offset_x if vx_state >= 0 else -look_offset_x
-                            kalman_target_x_norm = clamp(kalman_pred_x + look_offset_x, 0.01, 0.99)
+                        thresh_x = cfg["deadband_exit_x"] if pan_active else cfg["deadband_enter_x"]
+                        thresh_y = cfg["deadband_exit_y"] if tilt_active else cfg["deadband_enter_y"]
 
-                        # Convert normalized Kalman target to pixel coordinates (use full width/height, not screen_center)
-                        kalman_target_x_px = int(kalman_target_x_norm * width)
-                        kalman_target_y_px = int(kalman_target_y_norm * height)
+                        pan_dir = 0x03
+                        pan_speed = 0
+                        tilt_dir = 0x03
+                        tilt_speed = 0
 
-                        # Store debug tracking variables for overlay visualization
-                        debug_raw_target_x = target_x
-                        debug_raw_target_y = target_y
-                        debug_kalman_target_x = kalman_target_x_px
-                        debug_kalman_target_y = kalman_target_y_px
-                    else:
-                        debug_raw_target_x = None
-                        debug_kalman_target_x = None
+                        if abs(error_x_px) > thresh_x:
+                            move_sign = 1 if error_x_px > 0 else -1
+                            if latched_endstop_dir != 0 and move_sign != latched_endstop_dir:
+                                latched_endstop_dir = 0
 
-                    # Use raw target if Kalman not enabled or no prediction available
-                    error_x_px, error_y_px = (target_x - screen_center_x, target_y - screen_center_y) \
-                        if not kalman_enabled or self._kalman_tracker is None else \
-                        (kalman_target_x_px - screen_center_x, kalman_target_y_px - screen_center_y)
+                            if latched_endstop_dir == move_sign:
+                                pan_active = False
+                                pan_dir = 0x03
+                                pan_speed = 0
+                            else:
+                                pan_active = True
+                                pan_dir = 0x02 if move_sign > 0 else 0x01
+                                raw_pan_speed, norm_err_x = compute_axis_speed(
+                                    error_px=error_x_px,
+                                    half_span_px=screen_center_x,
+                                    deadband_px=thresh_x,
+                                    min_speed=cfg["min_pan_speed"],
+                                    max_speed=cfg["max_pan_speed"],
+                                    kd=cfg["pan_kd"],
+                                    prev_norm_error=prev_norm_error_x,
+                                    dt=det_dt,
+                                    is_new_detection=is_new_detection,
+                                )
+                                if is_new_detection:
+                                    prev_norm_error_x = norm_err_x
 
-                    thresh_x = cfg["deadband_exit_x"] if pan_active else cfg["deadband_enter_x"]
-                    thresh_y = cfg["deadband_exit_y"] if tilt_active else cfg["deadband_enter_y"]
+                                slew_enabled = cfg.get("slew_rate_enabled", True)
+                                max_pan_accel = cfg.get("max_pan_accel", 800.0)
+                                if slew_enabled and self._pan_slew is None:
+                                    self._pan_slew = SlewRateLimiter(max_accel=max_pan_accel, dt=loop_dt)
+                                pan_speed = (
+                                    abs(int(self._pan_slew.update(move_sign * raw_pan_speed, loop_dt)))
+                                    if slew_enabled and self._pan_slew is not None
+                                    else int(raw_pan_speed)
+                                )
 
-                    pan_dir = 0x03
-                    pan_speed = 0
-                    tilt_dir = 0x03
-                    tilt_speed = 0
-
-                    if abs(error_x_px) > thresh_x:
-                        move_sign = 1 if error_x_px > 0 else -1
-                        if latched_endstop_dir != 0 and move_sign != latched_endstop_dir:
-                            latched_endstop_dir = 0
-
-                        if latched_endstop_dir == move_sign:
+                                pan_speed, hit_limit = apply_hard_endstop(move_sign, pan_speed, current_encoder, cfg)
+                                if hit_limit:
+                                    latched_endstop_dir = move_sign
+                                    pan_active = False
+                                    pan_dir = 0x03
+                                    pan_speed = 0
+                                    xc.force_pan_stop()
+                        else:
                             pan_active = False
-                            pan_dir = 0x03
-                            pan_speed = 0
-                        else:
-                            pan_active = True
-                            pan_dir = 0x02 if move_sign > 0 else 0x01
-                            raw_pan_speed, norm_err_x = compute_axis_speed(
-                                error_px=error_x_px,
-                                half_span_px=screen_center_x,
-                                deadband_px=thresh_x,
-                                min_speed=cfg["min_pan_speed"],
-                                max_speed=cfg["max_pan_speed"],
-                                kd=cfg["pan_kd"],
-                                prev_norm_error=prev_norm_error_x,
+                            prev_norm_error_x = None
+
+                        if abs(error_y_px) > thresh_y:
+                            tilt_active = True
+                            tilt_sign = 1 if error_y_px > 0 else -1
+                            tilt_dir = 0x02 if tilt_sign > 0 else 0x01
+                            raw_tilt_speed, norm_err_y = compute_axis_speed(
+                                error_px=error_y_px,
+                                half_span_px=screen_center_y,
+                                deadband_px=thresh_y,
+                                min_speed=cfg["min_tilt_speed"],
+                                max_speed=cfg["max_tilt_speed"],
+                                kd=cfg["tilt_kd"],
+                                prev_norm_error=prev_norm_error_y,
                                 dt=det_dt,
                                 is_new_detection=is_new_detection,
                             )
                             if is_new_detection:
-                                prev_norm_error_x = norm_err_x
+                                prev_norm_error_y = norm_err_y
 
-                            # Apply SlewRateLimiter for smooth speed transitions
                             slew_enabled = cfg.get("slew_rate_enabled", True)
-                            max_pan_accel = cfg.get("max_pan_accel", 800.0)
-                            if slew_enabled and self._pan_slew is None:
-                                self._pan_slew = SlewRateLimiter(max_accel=max_pan_accel, dt=det_dt)
-                            pan_speed = self._pan_slew.update(move_sign * raw_pan_speed, det_dt) if slew_enabled else int(raw_pan_speed)
+                            max_tilt_accel = cfg.get("max_tilt_accel", 400.0)
+                            if slew_enabled and self._tilt_slew is None:
+                                self._tilt_slew = SlewRateLimiter(max_accel=max_tilt_accel, dt=loop_dt)
+                            tilt_speed = (
+                                abs(int(self._tilt_slew.update(tilt_sign * raw_tilt_speed, loop_dt)))
+                                if slew_enabled and self._tilt_slew is not None
+                                else int(raw_tilt_speed)
+                            )
+                        else:
+                            tilt_active = False
+                            prev_norm_error_y = None
 
-                            pan_speed, hit_limit = apply_hard_endstop(move_sign, pan_speed, current_encoder, cfg)
-                            if hit_limit:
-                                latched_endstop_dir = move_sign
-                                pan_active = False
-                                pan_dir = 0x03
-                                pan_speed = 0
-                                xc.force_pan_stop()
+                        xc.move(pan_dir, tilt_dir, pan_speed, tilt_speed)
                     else:
                         pan_active = False
-                        prev_norm_error_x = None
-
-                    if abs(error_y_px) > thresh_y:
-                        tilt_active = True
-                        tilt_dir = 0x02 if error_y_px > 0 else 0x01
-                        raw_tilt_speed, norm_err_y = compute_axis_speed(
-                            error_px=error_y_px,
-                            half_span_px=screen_center_y,
-                            deadband_px=thresh_y,
-                            min_speed=cfg["min_tilt_speed"],
-                            max_speed=cfg["max_tilt_speed"],
-                            kd=cfg["tilt_kd"],
-                            prev_norm_error=prev_norm_error_y,
-                            dt=det_dt,
-                            is_new_detection=is_new_detection,
-                        )
-                        if is_new_detection:
-                            prev_norm_error_y = norm_err_y
-
-                        # Apply SlewRateLimiter for smooth speed transitions
-                        slew_enabled = cfg.get("slew_rate_enabled", True)
-                        max_tilt_accel = cfg.get("max_tilt_accel", 400.0)
-                        if slew_enabled and self._tilt_slew is None:
-                            self._tilt_slew = SlewRateLimiter(max_accel=max_tilt_accel, dt=det_dt)
-                        tilt_speed = self._tilt_slew.update(tilt_dir * raw_tilt_speed, det_dt) if slew_enabled else int(raw_tilt_speed)
-
-                        tilt_speed, hit_limit = apply_hard_endstop(tilt_dir, tilt_speed, current_encoder, cfg)
-                        if hit_limit:
-                            tilt_active = False
-                            xc.stop()
-                    else:
                         tilt_active = False
+                        prev_norm_error_x = None
                         prev_norm_error_y = None
 
-                    xc.move(pan_dir, tilt_dir, pan_speed, tilt_speed)
-                else:
-                    pan_active = False
-                    tilt_active = False
-                    prev_norm_error_x = None
-                    prev_norm_error_y = None
-
-                    if target_lost_since is None:
-                        target_lost_since = now
-                        xc.stop()
-
-                    if (now - target_lost_since) >= cfg["target_lost_debounce_seconds"]:
-                        if not in_scan_mode:
-                            in_scan_mode = True
-                            scan_start_time = now
-                            if target_lost_side == 0:
-                                target_lost_side = -1 if target_last_x < screen_center_x else 1
-
-                        base_scan_speed = min(int(cfg["max_pan_speed"] * cfg["scan_speed_multiplier"]), 10000)
-
-                        if target_lost_side < 0 and current_encoder <= (cfg["left_endstop"] + cfg["hard_stop_margin_steps"]):
-                            target_lost_side = 1
-                            scan_start_time = now
-                            latched_endstop_dir = 0
-                        elif target_lost_side > 0 and current_encoder >= (cfg["right_endstop"] - cfg["hard_stop_margin_steps"]):
-                            target_lost_side = -1
-                            scan_start_time = now
-                            latched_endstop_dir = 0
-
-                        scan_speed, hit_limit = apply_hard_endstop(target_lost_side, base_scan_speed, current_encoder, cfg)
-                        if hit_limit:
-                            xc.force_pan_stop()
-                            target_lost_side *= -1
-                            scan_start_time = now
-                        else:
-                            scan_dir = 0x01 if target_lost_side < 0 else 0x02
-                            xc.move(scan_dir, 0x03, scan_speed, 0)
-
-                        if (now - scan_start_time) >= cfg["scan_duration_seconds"]:
-                            in_scan_mode = False
-                            target_lost_side *= -1
+                        if target_lost_since is None:
+                            target_lost_since = now
                             xc.stop()
+
+                        if (now - target_lost_since) >= cfg["target_lost_debounce_seconds"]:
+                            if not in_scan_mode:
+                                in_scan_mode = True
+                                scan_start_time = now
+                                if target_lost_side == 0:
+                                    target_lost_side = -1 if target_last_x < screen_center_x else 1
+
+                            base_scan_speed = min(int(cfg["max_pan_speed"] * cfg["scan_speed_multiplier"]), 10000)
+
+                            if target_lost_side < 0 and current_encoder <= (cfg["left_endstop"] + cfg["hard_stop_margin_steps"]):
+                                target_lost_side = 1
+                                scan_start_time = now
+                                latched_endstop_dir = 0
+                            elif target_lost_side > 0 and current_encoder >= (cfg["right_endstop"] - cfg["hard_stop_margin_steps"]):
+                                target_lost_side = -1
+                                scan_start_time = now
+                                latched_endstop_dir = 0
+
+                            scan_speed, hit_limit = apply_hard_endstop(target_lost_side, base_scan_speed, current_encoder, cfg)
+                            if hit_limit:
+                                xc.force_pan_stop()
+                                target_lost_side *= -1
+                                scan_start_time = now
+                            else:
+                                scan_dir = 0x01 if target_lost_side < 0 else 0x02
+                                xc.move(scan_dir, 0x03, scan_speed, 0)
+
+                            if (now - scan_start_time) >= cfg["scan_duration_seconds"]:
+                                in_scan_mode = False
+                                target_lost_side *= -1
+                                xc.stop()
+                except Exception as exc:
+                    import traceback
+                    print(f"[TRACKING LOOP ERROR] {exc}")
+                    traceback.print_exc()
 
             with self._status_lock:
                 self._target_detected = best_target is not None
                 self._in_scan_mode = in_scan_mode and cfg["tracking_enabled"]
                 self._active_target_class = best_class
 
-            # CPU-saving stream: only annotate and JPEG-encode when Web GUI viewers exist
-            if has_viewers:
+            # CPU-saving stream: only annotate and JPEG-encode when Web GUI viewers exist (~10-12 FPS)
+            if has_viewers and (now_mono - last_preview_ts) >= 0.085:
+                last_preview_ts = now_mono
                 annotated = self._draw_overlays(
                     frame=frame,
                     cfg=cfg,
