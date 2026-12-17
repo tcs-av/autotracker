@@ -37,6 +37,17 @@ const INT_FIELDS = new Set([
   "left_endstop",
   "right_endstop",
   "hard_stop_margin_steps",
+  // Multi-cue recovery (CP4)
+  "neutral_tilt_encoder",
+  "reacquire_confirm_frames",
+  // Court-zone director (Approach 3)
+  "left_hoop_pan",
+  "right_hoop_pan",
+  "left_hoop_tilt",
+  "midcourt_tilt",
+  "right_hoop_tilt",
+  "tilt_curve_deadband_steps",
+  "reset_pan_speed",
 ]);
 
 const FLOAT_FIELDS = new Set([
@@ -52,12 +63,32 @@ const FLOAT_FIELDS = new Set([
   "kalman_measurement_noise",
   "kalman_lead_sec",
   "kalman_coast_sec",
+  "coast_velocity_decay",
+  // World-space tracking helpers
+  "camera_hfov_deg",
+  "outlier_gate_norm",
+  "speed_curve_exponent",
   // Lookahead framing parameters
   "lookahead_x_gain",
   "lookahead_max_offset",
   // Slew-rate limiter parameters
   "max_pan_accel",
   "max_tilt_accel",
+  // Multi-cue recovery (CP4)
+  "secondary_hold_seconds",
+  "motion_diff_threshold",
+  "motion_min_area_ratio",
+  // Court-zone director (Approach 3)
+  "safe_margin_x_pct",
+  "anchor_smoothing_alpha",
+  "fast_break_vel_threshold",
+  "fast_break_slew_sec",
+  "hoop_hold_sec",
+  "extended_loss_reset_sec",
+  // Action-box adaptations (Approach 1/2 add-ons)
+  "bbox_jitter_threshold",
+  "bbox_noise_scale",
+  "min_reacquire_area_ratio",
 ]);
 
 const BOOL_FIELDS = new Set([
@@ -67,6 +98,10 @@ const BOOL_FIELDS = new Set([
   "kalman_enabled",
   "lookahead_enabled",
   "slew_rate_enabled",
+  // Multi-cue tracking (CP4)
+  "use_bytetrack",
+  // Court-zone director (Approach 3)
+  "use_court_tilt_curve",
 ]);
 
 function renderTrackingToggle(enabled) {
@@ -131,7 +166,10 @@ async function loadConfig() {
       if (!el.name || !(el.name in cfg)) continue;
       if (el.type === "checkbox") {
         el.checked = Boolean(cfg[el.name]);
-      } else if (el.name === "target_class_priority" && Array.isArray(cfg[el.name])) {
+      } else if (
+        (el.name === "target_class_priority" || el.name === "secondary_cluster_classes") &&
+        Array.isArray(cfg[el.name])
+      ) {
         el.value = cfg[el.name].join(", ");
       } else {
         el.value = cfg[el.name] ?? "";
@@ -192,7 +230,7 @@ settingsForm.addEventListener("submit", async (evt) => {
       payload[el.name] = parseInt(el.value, 10);
     } else if (FLOAT_FIELDS.has(el.name)) {
       payload[el.name] = parseFloat(el.value);
-    } else if (el.name === "target_class_priority") {
+    } else if (el.name === "target_class_priority" || el.name === "secondary_cluster_classes") {
       payload[el.name] = el.value
         .split(",")
         .map((s) => s.trim())

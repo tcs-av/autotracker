@@ -43,15 +43,44 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "deadband_exit_x": 80,
     "deadband_enter_y": 100,
     "deadband_exit_y": 65,
-    "min_pan_speed": 500,
+    "min_pan_speed": 150,
     "max_pan_speed": 4500,
-    "min_tilt_speed": 500,
+    "min_tilt_speed": 150,
     "max_tilt_speed": 1500,
     "pan_kd": 0.15,
     "tilt_kd": 0.10,
-    "target_lost_debounce_seconds": 2.5,
+    "target_lost_debounce_seconds": 0.6,
+    # Deprecated: SCAN no longer bounces mid-court on a timer; kept for config compatibility.
     "scan_duration_seconds": 2.0,
-    "scan_speed_multiplier": 0.8,
+    "scan_speed_multiplier": 0.40,
+    # Multi-cue play gravity + recovery (CP2/CP3 keys, formalized)
+    "use_bytetrack": True,
+    "secondary_cluster_classes": ["person", "player"],
+    "secondary_hold_seconds": 2.0,
+    "neutral_tilt_encoder": 0,
+    "reacquire_confirm_frames": 2,
+    # Tier-3 motion cue thresholds
+    "motion_diff_threshold": 24,
+    "motion_min_area_ratio": 0.02,
+    # Action-box adaptations (Approach 1/2 add-ons)
+    "bbox_jitter_threshold": 0.20,
+    "bbox_noise_scale": 8.0,
+    "min_reacquire_area_ratio": 0.002,
+    # Approach 3: court-zone virtual director (edge-aware framing + tilt curve + recovery)
+    "safe_margin_x_pct": 0.15,
+    "anchor_smoothing_alpha": 0.25,
+    "use_court_tilt_curve": True,
+    "left_hoop_pan": -2800,
+    "right_hoop_pan": 2800,
+    "left_hoop_tilt": 0,
+    "midcourt_tilt": 0,
+    "right_hoop_tilt": 0,
+    "tilt_curve_deadband_steps": 25,
+    "fast_break_vel_threshold": 1200.0,
+    "fast_break_slew_sec": 1.2,
+    "hoop_hold_sec": 1.5,
+    "extended_loss_reset_sec": 2.0,
+    "reset_pan_speed": 1800,
     "center_encoder": -38,
     "left_endstop": -3819,
     "right_endstop": 3819,
@@ -66,16 +95,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "kalman_process_noise": 1.0,
     "kalman_measurement_noise": 0.02,
     "kalman_lead_sec": 0.10,
-    "kalman_coast_sec": 0.25,
+    # Coasting: keep driving (decayed) for this long after the last detection
+    "kalman_coast_sec": 0.60,
+    "coast_velocity_decay": 2.5,
+    # World-space tracking helpers
+    "camera_hfov_deg": 55.0,
+    "outlier_gate_norm": 0.35,
     # Look-ahead framing (velocity-based horizontal lead)
     "lookahead_enabled": True,
     "lookahead_x_gain": 0.15,
     "lookahead_max_offset": 0.12,
     "framing_offset_y": 0.0,
+    # Nonlinear error-to-speed shaping (>1 = gentler start outside deadband)
+    "speed_curve_exponent": 1.6,
     # Slew-rate limiter (smooth speed transitions)
     "slew_rate_enabled": True,
-    "max_pan_accel": 800.0,
-    "max_tilt_accel": 400.0,
+    "max_pan_accel": 3500.0,
+    "max_tilt_accel": 1500.0,
 }
 
 
@@ -111,21 +147,58 @@ def _coerce_config(raw: dict[str, Any]) -> dict[str, Any]:
     cfg["target_class_priority"] = _normalize_priority_list(cfg.get("target_class_priority"))
     cfg["enable_model_inference"] = bool(cfg.get("enable_model_inference", True))
 
+    # Multi-cue play gravity + recovery keys (formalized in CP4)
+    cfg["use_bytetrack"] = bool(cfg.get("use_bytetrack", True))
+    raw_secondary = cfg.get("secondary_cluster_classes")
+    if isinstance(raw_secondary, str):
+        secondary_items = [p.strip().lower() for p in raw_secondary.split(",") if p.strip()]
+    elif isinstance(raw_secondary, (list, tuple)):
+        secondary_items = [str(p).strip().lower() for p in raw_secondary if str(p).strip()]
+    else:
+        secondary_items = []
+    cfg["secondary_cluster_classes"] = secondary_items or ["person", "player"]
+    cfg["secondary_hold_seconds"] = max(0.1, float(cfg.get("secondary_hold_seconds", 2.0)))
+    cfg["neutral_tilt_encoder"] = int(cfg.get("neutral_tilt_encoder", 0))
+    cfg["reacquire_confirm_frames"] = max(1, int(cfg.get("reacquire_confirm_frames", 2)))
+
+    # Approach 3: court-zone virtual director keys (CP4)
+    cfg["safe_margin_x_pct"] = min(0.49, max(0.0, float(cfg.get("safe_margin_x_pct", 0.15))))
+    cfg["anchor_smoothing_alpha"] = min(1.0, max(0.01, float(cfg.get("anchor_smoothing_alpha", 0.25))))
+    cfg["use_court_tilt_curve"] = bool(cfg.get("use_court_tilt_curve", True))
+    cfg["left_hoop_pan"] = int(cfg.get("left_hoop_pan", -2800))
+    cfg["right_hoop_pan"] = int(cfg.get("right_hoop_pan", 2800))
+    cfg["left_hoop_tilt"] = int(cfg.get("left_hoop_tilt", 0))
+    cfg["midcourt_tilt"] = int(cfg.get("midcourt_tilt", 0))
+    cfg["right_hoop_tilt"] = int(cfg.get("right_hoop_tilt", 0))
+    cfg["tilt_curve_deadband_steps"] = max(0, int(cfg.get("tilt_curve_deadband_steps", 25)))
+    cfg["fast_break_vel_threshold"] = max(1.0, float(cfg.get("fast_break_vel_threshold", 1200.0)))
+    cfg["fast_break_slew_sec"] = min(10.0, max(0.1, float(cfg.get("fast_break_slew_sec", 1.2))))
+    cfg["hoop_hold_sec"] = min(30.0, max(0.0, float(cfg.get("hoop_hold_sec", 1.5))))
+    cfg["extended_loss_reset_sec"] = min(60.0, max(0.0, float(cfg.get("extended_loss_reset_sec", 2.0))))
+    cfg["reset_pan_speed"] = max(1, int(cfg.get("reset_pan_speed", 1800)))
+    cfg["motion_diff_threshold"] = max(1, int(cfg.get("motion_diff_threshold", 24)))
+    cfg["motion_min_area_ratio"] = max(0.0, min(1.0, float(cfg.get("motion_min_area_ratio", 0.02))))
+
+    # Action-box adaptations (Approach 1/2 add-ons)
+    cfg["bbox_jitter_threshold"] = min(1.0, max(0.01, float(cfg.get("bbox_jitter_threshold", 0.20))))
+    cfg["bbox_noise_scale"] = min(50.0, max(0.0, float(cfg.get("bbox_noise_scale", 8.0))))
+    cfg["min_reacquire_area_ratio"] = min(0.5, max(0.0, float(cfg.get("min_reacquire_area_ratio", 0.002))))
+
     cfg["deadband_enter_x"] = max(0, int(cfg.get("deadband_enter_x", 120)))
     cfg["deadband_exit_x"] = max(0, min(cfg["deadband_enter_x"], int(cfg.get("deadband_exit_x", 80))))
     cfg["deadband_enter_y"] = max(0, int(cfg.get("deadband_enter_y", 100)))
     cfg["deadband_exit_y"] = max(0, min(cfg["deadband_enter_y"], int(cfg.get("deadband_exit_y", 65))))
 
-    cfg["min_pan_speed"] = max(10, min(10000, int(cfg.get("min_pan_speed", 500))))
+    cfg["min_pan_speed"] = max(10, min(10000, int(cfg.get("min_pan_speed", 150))))
     cfg["max_pan_speed"] = max(cfg["min_pan_speed"], min(10000, int(cfg.get("max_pan_speed", 4500))))
-    cfg["min_tilt_speed"] = max(10, min(10000, int(cfg.get("min_tilt_speed", 500))))
+    cfg["min_tilt_speed"] = max(10, min(10000, int(cfg.get("min_tilt_speed", 150))))
     cfg["max_tilt_speed"] = max(cfg["min_tilt_speed"], min(10000, int(cfg.get("max_tilt_speed", 1500))))
     cfg["pan_kd"] = float(cfg.get("pan_kd", 0.15))
     cfg["tilt_kd"] = float(cfg.get("tilt_kd", 0.10))
 
-    cfg["target_lost_debounce_seconds"] = max(0.0, float(cfg.get("target_lost_debounce_seconds", 2.5)))
+    cfg["target_lost_debounce_seconds"] = max(0.0, float(cfg.get("target_lost_debounce_seconds", 0.6)))
     cfg["scan_duration_seconds"] = max(0.1, float(cfg.get("scan_duration_seconds", 2.0)))
-    cfg["scan_speed_multiplier"] = max(0.05, min(1.0, float(cfg.get("scan_speed_multiplier", 0.8))))
+    cfg["scan_speed_multiplier"] = max(0.05, min(1.0, float(cfg.get("scan_speed_multiplier", 0.40))))
 
     cfg["center_encoder"] = int(cfg.get("center_encoder", -38))
     cfg["left_endstop"] = int(cfg.get("left_endstop", -3819))
@@ -142,7 +215,12 @@ def _coerce_config(raw: dict[str, Any]) -> dict[str, Any]:
     cfg["kalman_process_noise"] = float(cfg.get("kalman_process_noise", 1.0))
     cfg["kalman_measurement_noise"] = float(cfg.get("kalman_measurement_noise", 0.02))
     cfg["kalman_lead_sec"] = float(cfg.get("kalman_lead_sec", 0.10))
-    cfg["kalman_coast_sec"] = float(cfg.get("kalman_coast_sec", 0.25))
+    cfg["kalman_coast_sec"] = min(5.0, max(0.0, float(cfg.get("kalman_coast_sec", 0.60))))
+    cfg["coast_velocity_decay"] = max(0.0, float(cfg.get("coast_velocity_decay", 2.5)))
+
+    # World-space tracking helpers
+    cfg["camera_hfov_deg"] = min(170.0, max(10.0, float(cfg.get("camera_hfov_deg", 55.0))))
+    cfg["outlier_gate_norm"] = min(1.0, max(0.05, float(cfg.get("outlier_gate_norm", 0.35))))
 
     # Look-ahead framing parameters
     cfg["lookahead_enabled"] = bool(cfg.get("lookahead_enabled", True))
@@ -150,10 +228,13 @@ def _coerce_config(raw: dict[str, Any]) -> dict[str, Any]:
     cfg["lookahead_max_offset"] = float(cfg.get("lookahead_max_offset", 0.12))
     cfg["framing_offset_y"] = float(cfg.get("framing_offset_y", 0.0))
 
+    # Nonlinear error-to-speed shaping
+    cfg["speed_curve_exponent"] = min(4.0, max(1.0, float(cfg.get("speed_curve_exponent", 1.6))))
+
     # Slew-rate limiter parameters
     cfg["slew_rate_enabled"] = bool(cfg.get("slew_rate_enabled", True))
-    cfg["max_pan_accel"] = float(cfg.get("max_pan_accel", 800.0))
-    cfg["max_tilt_accel"] = float(cfg.get("max_tilt_accel", 400.0))
+    cfg["max_pan_accel"] = float(cfg.get("max_pan_accel", 3500.0))
+    cfg["max_tilt_accel"] = float(cfg.get("max_tilt_accel", 1500.0))
 
     return cfg
 
@@ -187,6 +268,7 @@ class CanonXCController:
 
         self._pos_lock = threading.Lock()
         self._cached_position = {"pan": default_center, "tilt": 0, "zoom": 0}
+        self._pos_history: collections.deque[tuple[float, float, float, float]] = collections.deque(maxlen=120)
         self._connected = False
         self._last_err_log = 0.0
         self._stopped = False
@@ -243,10 +325,16 @@ class CanonXCController:
             # Safety bypass for stop commands: send immediately without rate limit
             is_stop_only = params.get("c.1.pan") == "stop" and params.get("c.1.tilt") == "stop"
             
-            if not is_stop_only and (now - self._last_cmd_time) < self._min_cmd_interval:
-                # Rate-limited: put command back in queue for later
-                self._cmd_queue.appendleft(params)
-                continue
+            if not is_stop_only:
+                remaining = self._min_cmd_interval - (now - self._last_cmd_time)
+                if remaining > 0:
+                    # Sleep only the rate-limit window; a stop command or newer move wakes us.
+                    # Then send the newest queued command instead of stalling on the poll timeout.
+                    self._cmd_event.wait(timeout=remaining)
+                    self._cmd_event.clear()
+                    if self._cmd_queue:
+                        params = self._cmd_queue.popleft()
+                        cmd_tuple = tuple(sorted(params.items()))
 
             try:
                 resp = self._cmd_session.get(
@@ -271,8 +359,10 @@ class CanonXCController:
                 continue
             try:
                 pos = self._fetch_encoder_position(self._poll_session)
+                ts = time.monotonic()
                 with self._pos_lock:
                     self._cached_position = pos
+                    self._pos_history.append((ts, float(pos["pan"]), float(pos["tilt"]), float(pos["zoom"])))
                     self._connected = True
                 time.sleep(self._poll_interval)
             except Exception:
@@ -297,6 +387,43 @@ class CanonXCController:
     def get_cached_position(self) -> dict[str, int]:
         with self._pos_lock:
             return self._cached_position.copy()
+
+    def get_position_at(self, ts: float) -> dict[str, float]:
+        """Encoder position at monotonic timestamp `ts`.
+
+        Pan is linearly interpolated between bracketing samples; tilt/zoom come from the
+        nearest sample. Falls back to _cached_position when history is empty, and clamps
+        to the oldest/newest sample outside the recorded range.
+        """
+        with self._pos_lock:
+            if not self._pos_history:
+                cached = self._cached_position
+                return {"pan": float(cached["pan"]), "tilt": float(cached["tilt"]), "zoom": float(cached["zoom"])}
+            history = list(self._pos_history)
+
+        if ts <= history[0][0] or ts >= history[-1][0]:
+            _, pan, tilt, zoom = history[0] if ts <= history[0][0] else history[-1]
+            return {"pan": float(pan), "tilt": float(tilt), "zoom": float(zoom)}
+
+        # Binary search for bracketing samples (history is time-ordered)
+        lo, hi = 0, len(history) - 1
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if history[mid][0] <= ts:
+                lo = mid
+            else:
+                hi = mid
+
+        t_a, pan_a, tilt_a, _zoom_a = history[lo]
+        t_b, pan_b, tilt_b, zoom_b = history[hi]
+        span = t_b - t_a
+        alpha = 0.0 if span <= 1e-9 else (ts - t_a) / span
+        near = history[lo] if (ts - t_a) <= (t_b - ts) else history[hi]
+        return {
+            "pan": pan_a + (pan_b - pan_a) * alpha,
+            "tilt": float(near[2]),
+            "zoom": float(near[3]),
+        }
 
     def _enqueue_command(self, params: dict[str, Any]) -> None:
         if not self.enabled:
@@ -604,6 +731,49 @@ def clamp(value: float, min_val: float, max_val: float) -> float:
     return value
 
 
+# Residual slew speed (XC units) at/above which we creep instead of snap-stopping.
+SLEW_OUTPUT_THRESHOLD = 10.0
+
+
+def pixel_x_to_world_pan_deg(
+    target_x: float,
+    width: int,
+    enc_pan_steps_at_capture: float,
+    steps_per_deg: float,
+    hfov_deg: float,
+) -> float:
+    """Converts a screen-space x pixel to an absolute world pan angle (degrees).
+
+    The target's offset from the screen center is mapped through the camera HFOV and
+    added to the encoder pan at capture time. Positive result = target right of center,
+    which corresponds to increasing encoder values (right_endstop > left_endstop).
+    """
+    if width <= 0 or steps_per_deg <= 0 or hfov_deg <= 0:
+        return enc_pan_steps_at_capture / max(steps_per_deg, 1e-9)
+    offset_px = target_x - width * 0.5
+    offset_deg = offset_px * (hfov_deg / width)
+    return enc_pan_steps_at_capture / steps_per_deg + offset_deg
+
+
+def world_pan_deg_to_error_px(
+    world_pan_deg: float,
+    width: int,
+    current_enc_pan_steps: float,
+    steps_per_deg: float,
+    hfov_deg: float,
+) -> float:
+    """Converts a world pan angle to a screen error in pixels relative to center.
+
+    Positive return = target is right of screen center = camera should increase encoder.
+    This is the inverse mapping of pixel_x_to_world_pan_deg using the *current* encoder
+    position instead of the capture-time one, so camera motion cancels out.
+    """
+    if width <= 0 or steps_per_deg <= 0 or hfov_deg <= 0:
+        return 0.0
+    delta_deg = world_pan_deg - current_enc_pan_steps / steps_per_deg
+    return delta_deg * (width / hfov_deg)
+
+
 class SlewRateLimiter:
     """Smooths velocity commands with configurable acceleration and 2x faster deceleration toward zero."""
 
@@ -612,17 +782,20 @@ class SlewRateLimiter:
         self._dt = dt
         self._current_velocity = 0.0
 
-    def update(self, signed_target_velocity: float, dt: float) -> float:
+    def update(self, signed_target_velocity: float, dt: float, max_accel: Optional[float] = None) -> float:
         """
         Updates the smoothed velocity with slew-rate limiting.
 
         Args:
             signed_target_velocity: Desired signed velocity (can be positive, negative, or zero)
             dt: Time step in seconds
+            max_accel: optional live override of the acceleration limit (config hot-update)
 
         Returns:
             Smoothed velocity limited by slew rate
         """
+        if max_accel is not None and max_accel > 0.0:
+            self._max_accel = float(max_accel)
         # Clamp dt to prevent numerical instability
         dt = max(0.001, min(0.5, dt))
 
@@ -647,44 +820,155 @@ class SlewRateLimiter:
         self._current_velocity = 0.0
 
 
+class FramingAnchor:
+    """Edge-aware horizontal framing anchor for variable-sized boxes (court-zone director).
+
+    Hold zone: box fully inside [margin_left, margin_right] -> zero error; the camera holds
+    still even as players enter/exit the box and its center shifts. Push zone: a margin
+    breach pushes proportionally to the breach depth (x1 - margin_left / x2 - margin_right),
+    keeping the whole box on-screen instead of chasing its center. Oversized box (wider than
+    the safe zone): falls back to the raw center offset cx - width/2.
+
+    The computed error is exponentially low-pass filtered (`smoothing_alpha`) before it feeds
+    compute_axis_speed() / SlewRateLimiter, decoupling PTZ motion from raw box-center jitter.
+    """
+
+    def __init__(self, smoothing_alpha: float = 0.25):
+        self._alpha = max(0.01, min(1.0, float(smoothing_alpha)))
+        self._smoothed_error: Optional[float] = None
+
+    @property
+    def smoothing_alpha(self) -> float:
+        return self._alpha
+
+    @smoothing_alpha.setter
+    def smoothing_alpha(self, value: float) -> None:
+        self._alpha = max(0.01, min(1.0, float(value)))
+
+    @property
+    def smoothed_error(self) -> Optional[float]:
+        """Most recent filtered error (overlay marker / debugging)."""
+        return self._smoothed_error
+
+    def reset(self) -> None:
+        """Clears the low-pass state so a re-lock never inherits stale smoothing."""
+        self._smoothed_error = None
+
+    def compute(
+        self, box: tuple[int, int, int, int, int, int], width: int, cfg: dict[str, Any]
+    ) -> float:
+        """Smoothed horizontal framing error in px (positive = target right of center)."""
+        cx, _cy, x1, _y1, x2, _y2 = box
+        margin_pct = max(0.0, min(0.49, float(cfg.get("safe_margin_x_pct", 0.15))))
+        margin_left = margin_pct * width
+        margin_right = width - margin_left
+
+        if (x2 - x1) >= (margin_right - margin_left):
+            raw_error = float(cx - width // 2)      # oversized box: track its center
+        elif x1 < margin_left and x2 <= margin_right:
+            raw_error = float(x1 - margin_left)     # left breach -> push left (negative)
+        elif x2 > margin_right and x1 >= margin_left:
+            raw_error = float(x2 - margin_right)    # right breach -> push right (positive)
+        else:
+            raw_error = 0.0                         # hold zone: box fully inside margins
+
+        if self._smoothed_error is None:
+            self._smoothed_error = raw_error
+        else:
+            a = self._alpha
+            self._smoothed_error = a * raw_error + (1.0 - a) * self._smoothed_error
+        return float(self._smoothed_error)
+
+
+# ---- Approach 3: Court-Zone "Virtual Director" vocabulary -------------------------
+DIR_DIRECTING = "DIRECTING"                # normal operation: driving on a live cue
+DIR_FAST_BREAK = "FAST_BREAK_ANTICIPATE"   # lost at speed -> anticipate the hoop in motion direction
+DIR_HOOP_HOLD = "HOOP_HOLD"                # lost near a hoop (scrum) -> hold position briefly
+DIR_MIDCOURT_RESET = "MIDCOURT_RESET"      # center on center_encoder / midcourt_tilt and wait
+
+# |current_pan - hoop preset| within this band counts as "near the hoop" for scrum handling.
+HOOP_PROXIMITY_STEPS = 600
+
+
+def target_tilt_for_pan(current_pan: float, cfg: dict[str, Any]) -> int:
+    """Piecewise-linear pan->tilt court elevation curve (Approach 3 CP2).
+
+    Knots: (left_hoop_pan, left_hoop_tilt), (center_encoder, midcourt_tilt),
+    (right_hoop_pan, right_hoop_tilt) — sorted by pan so odd config orderings still work;
+    coincident knots are merged and out-of-range pans clamp to the endpoint tilts. Gives a
+    smooth court-elevation profile keyed purely on pan position, replacing reactive vertical
+    action-box chasing while the camera stays optically zoomed out.
+    """
+    left_pan = float(cfg.get("left_hoop_pan", -2800))
+    right_pan = float(cfg.get("right_hoop_pan", 2800))
+    center_pan = float(cfg.get("center_encoder", (left_pan + right_pan) / 2.0))
+    raw_pts = [
+        (left_pan, float(cfg.get("left_hoop_tilt", 0))),
+        (center_pan, float(cfg.get("midcourt_tilt", 0))),
+        (right_pan, float(cfg.get("right_hoop_tilt", 0))),
+    ]
+    raw_pts.sort(key=lambda p: p[0])
+    pts: list[tuple[float, float]] = []
+    for px, tx in raw_pts:
+        if pts and abs(px - pts[-1][0]) < 1e-6:
+            pts[-1] = (px, tx)  # merge coincident x knots (keep the later tilt)
+        else:
+            pts.append((px, tx))
+
+    x = float(current_pan)
+    if x <= pts[0][0]:
+        return int(round(pts[0][1]))
+    if x >= pts[-1][0]:
+        return int(round(pts[-1][1]))
+    for (x0, t0), (x1, t1) in zip(pts, pts[1:]):
+        if x0 <= x <= x1:
+            span = x1 - x0
+            frac = 0.0 if span <= 1e-9 else (x - x0) / span
+            return int(round(t0 + frac * (t1 - t0)))
+    return int(round(pts[-1][1]))
+
+
 class KalmanTracker2D:
     """
-    2D Kalman filter with constant-velocity model for smooth target tracking.
+    World-space 2D Kalman filter with constant-velocity model for smooth target tracking.
 
-    State vector: [x, y, vx, vy] in normalized screen coordinates (0.0 to 1.0)
-    Uses look-ahead framing for predictive horizontal positioning based on velocity.
+    State vector: [world_pan_deg, norm_y, v_pan_deg_s, v_norm_y_s]
+      - world_pan_deg: absolute pan angle (degrees) = encoder_steps / steps_per_degree
+        plus the target's HFOV-mapped offset from screen center at capture time.
+      - norm_y: vertical position normalized to 0.0..1.0 of frame height.
+
+    Tracking in world-space pan means camera rotation no longer corrupts the velocity
+    estimate: a stationary subject observed while the camera pans yields v_pan_deg_s ~ 0.
     """
 
     def __init__(self, lead_sec: float = 0.10, coast_sec: float = 0.25):
         self._lead_sec = lead_sec
         self._coast_sec = coast_sec
         self._initialized = False
-        self._dt = 1.0 / 30.0
 
-        # Initial state estimate (center of screen)
-        x, y = 0.5, 0.5
-        vx, vy = 0.0, 0.0
-
-        # State covariance matrix P (4x4 for [x, y, vx, vy])
+        # Initial state estimate [world_pan_deg, norm_y, v_pan_deg_s, v_norm_y_s]
+        self._state = np.zeros((4, 1), dtype=np.float64)
+        # State covariance matrix P (4x4 for [pan_deg, norm_y, v_pan, v_norm_y])
         self._P = np.eye(4) * 1.0
-        # Process noise Q (motion model uncertainty)
-        Q = np.diag([coast_sec**2] * 4) * 0.1
-
-        # Initial state vector [x, y, vx, vy]
-        self._state = np.array([[x], [y], [vx], [vy]], dtype=np.float64)
-        self._Q = Q
 
     def reset(self) -> None:
-        """Resets the Kalman filter to initial state."""
-        x, y = 0.5, 0.5
-        vx, vy = 0.0, 0.0
-        self._state = np.array([[x], [y], [vx], [vy]], dtype=np.float64)
+        """Resets the Kalman filter to an uninitialized zero-velocity state."""
+        self._state = np.zeros((4, 1), dtype=np.float64)
         self._P = np.eye(4) * 1.0
         self._initialized = False
 
+    def reinit(self, world_pan_deg: float, norm_y: float) -> None:
+        """Reseeds state at a measurement with fresh covariance (no stale-velocity snap)."""
+        self._state = np.array([[world_pan_deg], [norm_y], [0.0], [0.0]], dtype=np.float64)
+        self._P = np.eye(4) * 100.0
+        self._initialized = True
+
+    def is_initialized(self) -> bool:
+        return self._initialized
+
     def _transition_matrix(self, dt: float) -> np.ndarray:
         """Builds the state transition matrix F for constant-velocity model."""
-        # State vector order: [x, y, vx, vy]
+        # State vector order: [pan_deg, norm_y, v_pan, v_norm_y]
         return np.array([
             [1.0, 0.0,  dt, 0.0],
             [0.0, 1.0,  0.0, dt],
@@ -693,40 +977,49 @@ class KalmanTracker2D:
         ], dtype=np.float64)
 
     def _measurement_matrix(self) -> np.ndarray:
-        """Builds the measurement matrix H (only x, y are measured)."""
+        """Builds the measurement matrix H (only pan_deg and norm_y are measured)."""
         return np.array([
             [1.0, 0.0, 0.0, 0.0],
             [0.0, 1.0, 0.0, 0.0],
         ], dtype=np.float64)
 
-    def update(self, z_x: float, z_y: float, dt: float, process_noise: float = 1.0, measurement_noise: float = 0.02) -> tuple[float, float, float]:
+    @staticmethod
+    def _process_noise_matrix(dt: float) -> np.ndarray:
+        """Discrete constant-velocity process noise Q scaled by dt (per-axis block)."""
+        q = np.array([[dt ** 3 / 3.0, dt ** 2 / 2.0],
+                      [dt ** 2 / 2.0, dt]], dtype=np.float64)
+        return np.block([
+            [q, np.zeros((2, 2))],
+            [np.zeros((2, 2)), q],
+        ])
+
+    def update(self, world_pan_deg: float, norm_y: float, dt: float, process_noise: float = 1.0, measurement_noise: float = 0.02) -> tuple[float, float, float]:
         """
-        Updates Kalman filter state with a new measurement.
+        Updates Kalman filter state with a new world-space measurement.
 
         Args:
-            z_x: Normalized x position (0.0 to 1.0)
-            z_y: Normalized y position (0.0 to 1.0)
-            dt: Time delta since last update
-            process_noise: Process noise scaling factor
-            measurement_noise: Measurement noise covariance diagonal value
+            world_pan_deg: absolute target pan angle in degrees (capture-time encoder + HFOV offset)
+            norm_y: normalized vertical position (0.0 to 1.0)
+            dt: time delta since last update, seconds
+            process_noise: scales the dt-scaled discrete process noise Q
+            measurement_noise: measurement noise covariance diagonal value
 
         Returns:
-            Tuple of (updated_x, updated_y, predicted_x_at_lead_time)
+            Tuple of (world_pan_deg_state, norm_y_state, v_pan_deg_s)
         """
         # Clamp dt to prevent numerical instability
         dt = max(0.005, min(0.25, dt))
 
-        # Predict step with proper covariance propagation
+        # Predict step with proper covariance propagation and dt-scaled Q
         F = self._transition_matrix(dt)
-        x_pred = F @ self._state
-        # Proper covariance prediction: P = F * P * F^T + Q * process_noise
-        self._P = F @ self._P @ F.T + self._Q * process_noise
-        self._state = x_pred
+        self._state = F @ self._state
+        Q = self._process_noise_matrix(dt) * max(0.0, float(process_noise))
+        self._P = F @ self._P @ F.T + Q
 
         # Measurement update
         H = self._measurement_matrix()
-        z = np.array([[z_x], [z_y]], dtype=np.float64)
-        R = np.diag([measurement_noise, measurement_noise])  # Proper measurement noise matrix
+        z = np.array([[world_pan_deg], [norm_y]], dtype=np.float64)
+        R = np.diag([max(float(measurement_noise), 1e-9)] * 2)
 
         try:
             S = H @ self._P @ H.T + R
@@ -740,36 +1033,70 @@ class KalmanTracker2D:
             # If update fails, keep predicted state
             pass
 
-        return self._state[0, 0], self._state[1, 0], self._state[2, 0]
+        return float(self._state[0, 0]), float(self._state[1, 0]), float(self._state[2, 0])
 
-    def predict(self, lead_time: float) -> tuple[float, float, float]:
+    def predict(self, dt: float) -> tuple[float, float, float]:
         """
-        Predicts target position at future time.
+        Propagates the filter state forward by dt (coasting between fresh detections).
+        Mutates state and covariance.
 
         Args:
-            lead_time: Time in seconds to look ahead
+            dt: time step in seconds
 
         Returns:
-            Tuple of (predicted_x, predicted_y, velocity_at_prediction)
+            Tuple of (world_pan_deg, norm_y, v_pan_deg_s) after propagation
         """
         if not self._initialized:
-            return 0.5, 0.5, 0.0
+            return float(self._state[0, 0]), float(self._state[1, 0]), 0.0
 
-        F = self._transition_matrix(lead_time)
-        x_pred = F @ self._state
-        return x_pred[0, 0], x_pred[1, 0], self._state[2, 0]
+        dt = max(0.005, min(0.25, dt))
+        F = self._transition_matrix(dt)
+        self._state = F @ self._state
+        self._P = F @ self._P @ F.T + self._process_noise_matrix(dt)
+        return float(self._state[0, 0]), float(self._state[1, 0]), float(self._state[2, 0])
+
+    def peek(self, lead_sec: float = 0.0) -> tuple[float, float, float]:
+        """Non-mutating look-ahead prediction of the current state."""
+        lead = max(0.0, float(lead_sec))
+        pan = float(self._state[0, 0] + self._state[2, 0] * lead)
+        norm_y = float(self._state[1, 0] + self._state[3, 0] * lead)
+        return pan, norm_y, float(self._state[2, 0])
+
+    def decay_velocity(self, factor: float) -> None:
+        """Scales both velocity components by `factor` (momentum coasting decay)."""
+        f = max(0.0, min(1.0, float(factor)))
+        self._state[2, 0] *= f
+        self._state[3, 0] *= f
+
+
+def kalman_update_dt(last_advance_mono: Optional[float], now_mono: float, det_dt: float, loop_dt: float) -> float:
+    """Propagation dt for a fresh-detection Kalman update.
+
+    Returns the wall time elapsed since the filter state was last advanced
+    (stale frames already propagate it via predict()). Falls back to the raw
+    detection gap only while no advance timestamp is known yet. Passing det_dt
+    on top of per-frame stale predicts would double-count the inter-detection
+    gap, inflating the velocity estimate and overshoot after fast pans.
+    """
+    if last_advance_mono is not None:
+        dt = now_mono - last_advance_mono
+        return dt if dt > 0.0 else loop_dt
+    return det_dt if det_dt > 0.0 else loop_dt
 
 
 class InferenceWorker:
     """Runs exported ONNX/OpenVINO YOLO inference on CPU using only the freshest frame."""
 
-    def __init__(self, model: Optional[YOLO], imgsz: int = 640, conf: float = 0.5):
+    def __init__(self, model: Optional[YOLO], imgsz: int = 640, conf: float = 0.5, use_bytetrack: bool = True):
         self.device = select_compute_device()
         self._model = model
         self._imgsz = imgsz
         self._conf = conf
+        self._use_bytetrack = bool(use_bytetrack)
+        self._track_fallback_warned = False
         self._model_lock = threading.Lock()
-        self._queue: collections.deque[np.ndarray] = collections.deque(maxlen=1)
+        self._last_frame_ts = 0.0
+        self._queue: collections.deque[tuple[np.ndarray, float]] = collections.deque(maxlen=1)
         self._event = threading.Event()
         self._lock = threading.Lock()
         self._latest_result = None
@@ -786,20 +1113,44 @@ class InferenceWorker:
         with self._lock:
             self._latest_result = None
             self._latest_timestamp = 0.0
+            self._last_frame_ts = 0.0
             self._last_inference_ms = 0.0
+            self._track_fallback_warned = False
 
-    def update_settings(self, imgsz: int, conf: float) -> None:
+    def reset_tracker(self) -> None:
+        """Best-effort clear of persistent ByteTrack state so stale track IDs do not
+        survive a pause/re-enable or model swap (persist=True keeps them otherwise)."""
+        with self._model_lock:
+            model = self._model
+        if model is None:
+            return
+        predictor = getattr(model, "predictor", None)
+        trackers = list(getattr(predictor, "trackers", None) or [])
+        if not trackers:
+            trackers = list(getattr(model, "trackers", None) or [])
+        for trk in trackers:
+            reset_fn = getattr(trk, "reset", None)
+            if callable(reset_fn):
+                try:
+                    reset_fn()
+                except Exception:
+                    pass
+
+    def update_settings(self, imgsz: int, conf: float, use_bytetrack: Optional[bool] = None) -> None:
         with self._lock:
             self._imgsz = imgsz
             self._conf = conf
+            if use_bytetrack is not None:
+                self._use_bytetrack = bool(use_bytetrack)
 
-    def submit(self, frame: np.ndarray) -> None:
-        self._queue.append(frame)
+    def submit(self, frame: np.ndarray, frame_ts: float = 0.0) -> None:
+        self._queue.append((frame, frame_ts))
         self._event.set()
 
-    def get_latest(self) -> tuple[Any, float, float]:
+    def get_latest(self) -> tuple[Any, float, float, float]:
+        """Returns (result, completion_wallclock_ts, frame_capture_monotonic_ts, inference_ms)."""
         with self._lock:
-            return self._latest_result, self._latest_timestamp, self._last_inference_ms
+            return self._latest_result, self._latest_timestamp, self._last_frame_ts, self._last_inference_ms
 
     def _run(self) -> None:
         while not self._stopped:
@@ -809,7 +1160,8 @@ class InferenceWorker:
             if not self._queue:
                 continue
 
-            frame = self._queue.popleft()
+            item = self._queue.popleft()
+            frame, frame_ts = item
             with self._model_lock:
                 model = self._model
             if model is None:
@@ -818,20 +1170,41 @@ class InferenceWorker:
             with self._lock:
                 imgsz = self._imgsz
                 conf = self._conf
+                use_bt = self._use_bytetrack
 
             try:
                 t0 = time.perf_counter()
-                results = model(
-                    frame,
-                    device=self.device,
-                    imgsz=imgsz,
-                    conf=conf,
-                    verbose=False,
-                )
+                results = None
+                if use_bt:
+                    # ByteTrack keeps persistent track IDs across frames (sticky target selection);
+                    # any failure falls back cleanly to plain detect-only inference.
+                    try:
+                        results = model.track(
+                            frame,
+                            persist=True,
+                            tracker="bytetrack.yaml",
+                            device=self.device,
+                            imgsz=imgsz,
+                            conf=conf,
+                            verbose=False,
+                        )
+                    except Exception as track_exc:
+                        if not self._track_fallback_warned:
+                            print(f"[INFERENCE WARNING] model.track() failed; using detect-only fallback: {track_exc}")
+                            self._track_fallback_warned = True
+                if results is None:
+                    results = model(
+                        frame,
+                        device=self.device,
+                        imgsz=imgsz,
+                        conf=conf,
+                        verbose=False,
+                    )
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 with self._lock:
                     self._latest_result = results[0]
                     self._latest_timestamp = time.time()
+                    self._last_frame_ts = frame_ts
                     self._last_inference_ms = elapsed_ms
             except Exception as exc:
                 print(f"[INFERENCE ERROR] {exc}")
@@ -853,14 +1226,21 @@ def compute_axis_speed(
     prev_norm_error: Optional[float],
     dt: float,
     is_new_detection: bool,
+    curve_exponent: float = 1.0,
 ) -> tuple[int, float]:
-    """Computes PD speed scaled from min_speed outside deadband to max_speed at edge."""
+    """Computes PD speed scaled from min_speed outside deadband to max_speed at edge.
+
+    The excess-error ramp is shaped by curve_exponent (>=1.0): values above 1 make the
+    speed rise gently just past the deadband and approach max_speed only near frame edges,
+    which suppresses jitter on small errors while preserving full authority at large ones.
+    """
     half_span = max(1.0, float(half_span_px))
     norm_error = error_px / half_span
     deadband_norm = deadband_px / half_span
 
     excess_ratio = min(1.0, max(0.0, (abs(norm_error) - deadband_norm) / max(1e-6, 1.0 - deadband_norm)))
-    base_speed = min_speed + excess_ratio * (max_speed - min_speed)
+    shaped_ratio = excess_ratio ** max(1.0, float(curve_exponent))
+    base_speed = min_speed + shaped_ratio * (max_speed - min_speed)
 
     d_adjust = 0.0
     if is_new_detection and prev_norm_error is not None and 0.01 <= dt <= 0.5:
@@ -943,6 +1323,10 @@ class AutoTrackerEngine:
 
         # Kalman filter and slew-rate limiter state
         self._kalman_tracker: Optional[KalmanTracker2D] = None
+        # Monotonic timestamp of the last moment the Kalman state was propagated forward
+        # (via predict() or update()); used so detections never double-count time already
+        # advanced by per-frame coasting predicts on stale frames.
+        self._last_kalman_advance_mono: Optional[float] = None
         self._kalman_valid_detection = False
         self._pan_slew: Optional[SlewRateLimiter] = None
         self._tilt_slew: Optional[SlewRateLimiter] = None
@@ -1012,6 +1396,7 @@ class AutoTrackerEngine:
             self._model,
             imgsz=cfg["inference_imgsz"],
             conf=cfg["confidence_threshold"],
+            use_bytetrack=bool(cfg.get("use_bytetrack", True)),
         )
         self._xc_controller = self._create_xc_controller(cfg)
         self._rtsp_reader = LatestFrameRTSPReader(cfg["rtsp_url"])
@@ -1061,6 +1446,9 @@ class AutoTrackerEngine:
             self._reset_tracking_state_flag = True
             if self._xc_controller is not None:
                 self._xc_controller.force_pan_stop()
+            # Clear persistent ByteTrack IDs so a re-enable starts from a clean track state
+            if self._inference_worker is not None:
+                self._inference_worker.reset_tracker()
             # Reset Kalman and limiters when tracking disabled
             if cfg.get("kalman_enabled", True) and self._kalman_tracker is not None:
                 self._kalman_tracker.reset()
@@ -1086,6 +1474,9 @@ class AutoTrackerEngine:
             self._reset_tracking_state_flag = True
             if self._xc_controller is not None:
                 self._xc_controller.force_pan_stop()
+            # Clear persistent ByteTrack IDs so a re-enable starts from a clean track state
+            if self._inference_worker is not None:
+                self._inference_worker.reset_tracker()
             # Reset Kalman and limiters when tracking disabled
             if new_cfg.get("kalman_enabled", True) and self._kalman_tracker is not None:
                 self._kalman_tracker.reset()
@@ -1114,11 +1505,13 @@ class AutoTrackerEngine:
             new_model = self._load_model_for_config(new_cfg)
             self._model = new_model
             self._inference_worker.set_model(new_model)
+            self._inference_worker.reset_tracker()
 
         if self._inference_worker is not None:
             self._inference_worker.update_settings(
                 imgsz=new_cfg["inference_imgsz"],
                 conf=new_cfg["confidence_threshold"],
+                use_bytetrack=bool(new_cfg.get("use_bytetrack", True)),
             )
 
         return copy.deepcopy(new_cfg)
@@ -1161,7 +1554,7 @@ class AutoTrackerEngine:
         rtsp_connected = bool(rtsp_reader is not None and rtsp_reader.connected)
         xc_connected = bool(xc is not None and xc.connected)
         enc = xc.get_cached_position() if xc is not None else {"pan": cfg["center_encoder"], "tilt": 0, "zoom": 0}
-        _, _, inf_ms = worker.get_latest() if worker is not None else (None, 0.0, 0.0)
+        _, _, _, inf_ms = worker.get_latest() if worker is not None else (None, 0.0, 0.0, 0.0)
 
         if not rtsp_connected:
             state = "Camera Disconnected"
@@ -1221,11 +1614,20 @@ class AutoTrackerEngine:
         priority_classes: list[str],
         last_x: int,
         last_y: int,
-    ) -> tuple[Optional[tuple[int, int]], Optional[str]]:
-        if latest_result is None or model is None or latest_result.boxes is None:
-            return None, None
+        last_track_id: Optional[int] = None,
+    ) -> tuple[Optional[tuple[int, int, int, int, int, int]], Optional[str], Optional[int]]:
+        """Selects the best target from the latest result.
 
-        candidates_by_class: dict[str, list[tuple[int, int]]] = collections.defaultdict(list)
+        Sticky track-ID policy: when ByteTrack IDs are available and the previously locked
+        `last_track_id` is still present among the highest-priority class candidates, it wins
+        over nearest-neighbor so the lock never jumps to a false positive. Returns
+        (best_box, class_name, track_id|None) where best_box = (cx, cy, x1, y1, x2, y2):
+        the full bounding box feeds the edge-aware FramingAnchor downstream.
+        """
+        if latest_result is None or model is None or latest_result.boxes is None:
+            return None, None, None
+
+        candidates_by_class: dict[str, list[tuple[tuple[int, int, int, int, int, int], Optional[int]]]] = collections.defaultdict(list)
         names = getattr(latest_result, "names", None) or getattr(model, "names", {})
 
         for box in latest_result.boxes:
@@ -1234,18 +1636,231 @@ class AutoTrackerEngine:
             if class_name not in priority_classes:
                 continue
             coords = box.xyxy[0]
-            cx = int((coords[0] + coords[2]) * 0.5)
-            cy = int((coords[1] + coords[3]) * 0.5)
-            candidates_by_class[class_name].append((cx, cy))
+            x1, y1 = int(coords[0]), int(coords[1])
+            x2, y2 = int(coords[2]), int(coords[3])
+            cx = int((x1 + x2) * 0.5)
+            cy = int((y1 + y2) * 0.5)
+            candidates_by_class[class_name].append(((cx, cy, x1, y1, x2, y2), self._box_track_id(box)))
 
         for target_cls in priority_classes:
-            pts = candidates_by_class.get(target_cls)
-            if not pts:
+            cands = candidates_by_class.get(target_cls)
+            if not cands:
                 continue
-            best_pt = min(pts, key=lambda p: (p[0] - last_x) ** 2 + (p[1] - last_y) ** 2)
-            return best_pt, target_cls
+            # Sticky: keep the previously locked track ID while it is still visible.
+            if last_track_id is not None:
+                sticky = next(((pt, tid) for pt, tid in cands if tid == last_track_id), None)
+                if sticky is not None:
+                    return sticky[0], target_cls, sticky[1]
+            best_pt, best_tid = min(
+                cands, key=lambda item: (item[0][0] - last_x) ** 2 + (item[0][1] - last_y) ** 2
+            )
+            return best_pt, target_cls, best_tid
 
-        return None, None
+        return None, None, None
+
+    @staticmethod
+    def _box_track_id(box: Any) -> Optional[int]:
+        """Duck-typed ByteTrack ID extraction (tensor/list/scalar); negative/absent => None."""
+        try:
+            raw = getattr(box, "id", None)
+            if raw is None:
+                return None
+            val = float(raw[0] if hasattr(raw, "__getitem__") else raw)
+            tid = int(val)
+            return tid if tid >= 0 else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _cluster_centroid(
+        points: list[tuple[int, int]], last_x: int, width: int
+    ) -> Optional[tuple[int, int]]:
+        """Median centroid of the largest spatial cluster of player points.
+
+        Single-linkage clustering on x (players share court height; x separates them).
+        When no dominant cluster exists, falls back to the median of the top-3 boxes
+        closest to the last lock position ("play gravity": follow the group, not noise).
+        """
+        if not points:
+            return None
+        if len(points) == 1:
+            return points[0]
+
+        gap = max(24.0, width * 0.18)
+        order = sorted(range(len(points)), key=lambda i: points[i][0])
+        clusters: list[list[int]] = [[order[0]]]
+        for idx in order[1:]:
+            if points[idx][0] - points[clusters[-1][-1]][0] <= gap:
+                clusters[-1].append(idx)
+            else:
+                clusters.append([idx])
+
+        # Largest cluster wins; ties broken toward the side of the previous lock.
+        best = max(
+            clusters,
+            key=lambda c: (len(c), -abs(sum(points[i][0] for i in c) / len(c) - last_x)),
+        )
+        members = [points[i] for i in best]
+        if len(members) < 2 or len(best) * 3 < len(points):
+            near = sorted(points, key=lambda p: (p[0] - last_x) ** 2)[:3]
+            members = near
+
+        xs = sorted(p[0] for p in members)
+        ys = sorted(p[1] for p in members)
+        n = len(members)
+        mid = n // 2
+        # True median: average the two middle values for even-sized groups.
+        mx = (xs[mid - 1] + xs[mid]) / 2 if n % 2 == 0 else xs[mid]
+        my = (ys[mid - 1] + ys[mid]) / 2 if n % 2 == 0 else ys[mid]
+        return (int(mx), int(my))
+
+    @staticmethod
+    def _secondary_classes_available(label_names: Any, secondary_classes: list[str]) -> bool:
+        """True when at least one configured secondary class exists in the model's label map.
+
+        Duck-typed for ultralytics `model.names` / `result.names` (dict id->name or sequence).
+        When labels cannot be inspected we assume availability so Tier 2 is never bypassed on a guess.
+        """
+        if not secondary_classes:
+            return False
+        try:
+            if hasattr(label_names, "values"):
+                available = {str(v).strip().lower() for v in label_names.values()}
+            elif label_names is None:
+                return True
+            else:
+                available = {str(v).strip().lower() for v in label_names}
+        except Exception:
+            return True
+        return any(cls in available for cls in secondary_classes)
+
+    def _select_secondary_target(
+        self,
+        latest_result: Any,
+        model: Optional[YOLO],
+        secondary_classes: list[str],
+        last_x: int,
+        width: int,
+    ) -> Optional[tuple[int, int]]:
+        """Tier-2 cue: player-cluster centroid from `secondary_classes` boxes."""
+        if latest_result is None or model is None or latest_result.boxes is None:
+            return None
+        names = getattr(latest_result, "names", None) or getattr(model, "names", {})
+        # Approach 2 add-on: an `action`-only detector has no person/player labels at all;
+        # skip Tier 2 entirely (zero box-scanning overhead) so lock loss falls cleanly through
+        # to the stationary MOTION cue / director recovery instead of probing every frame.
+        if not self._secondary_classes_available(names, secondary_classes):
+            return None
+        points: list[tuple[int, int]] = []
+        for box in latest_result.boxes:
+            class_id = int(box.cls[0])
+            class_name = str(names.get(class_id, class_id)).lower()
+            if class_name not in secondary_classes:
+                continue
+            coords = box.xyxy[0]
+            points.append(
+                (int((coords[0] + coords[2]) * 0.5), int((coords[1] + coords[3]) * 0.5))
+            )
+        return self._cluster_centroid(points, last_x, width)
+
+    @staticmethod
+    def _motion_centroid(
+        gray_curr: Any, gray_prev: Any, cfg: dict[str, Any]
+    ) -> Optional[tuple[int, int]]:
+        """Tier-3 cue: centroid of the grayscale frame-difference motion blob.
+
+        Returns None when either baseline is missing or the changed-pixel area does
+        not exceed `motion_min_area_ratio` of the frame (noise floor).
+        """
+        try:
+            diff = np.abs(gray_curr.astype(np.int16) - gray_prev.astype(np.int16))
+            mask = diff > int(cfg.get("motion_diff_threshold", 24))
+            total = int(np.asarray(gray_curr).size) if hasattr(gray_curr, "size") else None
+            count = int(mask.sum())
+            min_area = float(cfg.get("motion_min_area_ratio", 0.02))
+            if total is not None and (total <= 0 or count < min_area * total):
+                return None
+            ys, xs = np.nonzero(mask)
+            if len(xs) == 0:
+                return None
+            return (int(xs.mean()), int(ys.mean()))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _gate_target_outlier(
+        best_target: tuple[int, ...],
+        pending_outlier_target: Optional[tuple[int, ...]],
+        kalman_tracker: "KalmanTracker2D",
+        width: int,
+        height: int,
+        current_encoder: float,
+        cfg: dict[str, Any],
+    ) -> tuple[Optional[tuple[int, ...]], Optional[tuple[int, ...]]]:
+        """Outlier gating (2-frame confirmation): a fresh candidate farther than outlier_gate_norm
+        from the Kalman-predicted screen position is stashed and only accepted if the next fresh
+        detection corroborates it. Rejects one-frame false positives / teleporting detections
+        without dropping real fast motion (which stays consistent frame-to-frame).
+
+        Returns:
+            Tuple of (accepted best_target or None, new pending_outlier_target or None).
+        """
+        if best_target is None or width <= 0 or height <= 0 or not kalman_tracker.is_initialized():
+            return best_target, pending_outlier_target
+
+        gate_norm = cfg["outlier_gate_norm"]
+        peek_pan_deg, peek_norm_y, _peek_v = kalman_tracker.peek(0.0)
+        anchor_x = width // 2 + world_pan_deg_to_error_px(
+            peek_pan_deg, width, current_encoder, cfg["steps_per_degree"], cfg["camera_hfov_deg"]
+        )
+        anchor_y = clamp(peek_norm_y, 0.01, 0.99) * height
+
+        if pending_outlier_target is not None:
+            px0, py0 = pending_outlier_target[0], pending_outlier_target[1]
+            confirm_dist = math.hypot((best_target[0] - px0) / width, (best_target[1] - py0) / height)
+            if confirm_dist > gate_norm:
+                # Teleport not corroborated by a second fresh detection: discard both.
+                return None, None
+            return best_target, None
+
+        dist_norm = math.hypot(
+            (best_target[0] - anchor_x) / width, (best_target[1] - anchor_y) / height
+        )
+        if dist_norm > gate_norm:
+            # Stash candidate; wait for one consistent fresh detection to accept.
+            return None, best_target
+        return best_target, pending_outlier_target
+
+    # ---- Approach 3: Court-Zone "Virtual Director" recovery helpers ----------------
+
+    def _director_entry_state(
+        self, current_pan: float, smoothed_vel_steps_s: Optional[float], cfg: dict[str, Any]
+    ) -> str:
+        """Decides the director recovery phase when a primary lock is lost (once per episode).
+
+        Fast break: |smoothed play velocity| above fast_break_vel_threshold -> anticipate the
+        hoop in the direction of motion. Near-hoop scrum: low speed within HOOP_PROXIMITY_STEPS
+        of either hoop preset -> hold position briefly. Otherwise MIDCOURT_RESET (the caller
+        gates its centering slew behind extended_loss_reset_sec when entered from a plain loss).
+        """
+        vel_threshold = float(cfg.get("fast_break_vel_threshold", 1200.0))
+        if smoothed_vel_steps_s is not None and abs(smoothed_vel_steps_s) > vel_threshold:
+            return DIR_FAST_BREAK
+        left_hoop = float(cfg.get("left_hoop_pan", -2800))
+        right_hoop = float(cfg.get("right_hoop_pan", 2800))
+        if min(abs(current_pan - left_hoop), abs(current_pan - right_hoop)) <= HOOP_PROXIMITY_STEPS:
+            return DIR_HOOP_HOLD
+        return DIR_MIDCOURT_RESET
+
+    def _director_phase_expired(
+        self, state: str, phase_start: float, now: float, cfg: dict[str, Any]
+    ) -> bool:
+        """True when an anticipation phase's time budget has elapsed (hands off to MIDCOURT_RESET)."""
+        if state == DIR_FAST_BREAK:
+            return (now - phase_start) >= float(cfg.get("fast_break_slew_sec", 1.2))
+        if state == DIR_HOOP_HOLD:
+            return (now - phase_start) >= float(cfg.get("hoop_hold_sec", 1.5))
+        return False
 
     def _draw_overlays(
         self,
@@ -1255,14 +1870,15 @@ class AutoTrackerEngine:
         best_target: Optional[tuple[int, int]],
         current_encoder: int,
         latched_endstop_dir: int,
-        in_scan_mode: bool,
-        scan_start_time: float,
-        target_lost_since: Optional[float],
         now: float,
         debug_raw_target_x: Optional[int] = None,
         debug_raw_target_y: Optional[int] = None,
         debug_kalman_target_x: Optional[int] = None,
         debug_kalman_target_y: Optional[int] = None,
+        track_state: Optional[str] = None,
+        v_pan_deg_s: Optional[float] = None,
+        cue_source: Optional[str] = None,
+        anchor_error: Optional[float] = None,
     ) -> np.ndarray:
         height, width = frame.shape[:2]
         screen_center_x = width // 2
@@ -1274,7 +1890,7 @@ class AutoTrackerEngine:
             annotated = frame.copy()
 
         if best_target is not None:
-            tx, ty = best_target
+            tx, ty = best_target[0], best_target[1]
             cv2.circle(annotated, (tx, ty), 8, (0, 0, 255), -1)
             cv2.line(annotated, (screen_center_x, screen_center_y), (tx, ty), (0, 255, 255), 2)
 
@@ -1302,14 +1918,34 @@ class AutoTrackerEngine:
             2,
         )
 
+        # Court-zone safe-margin guides (Approach 3): vertical hold-zone boundaries. The whole
+        # action box staying between them means zero pan error (camera holds still).
+        _margin_pct = max(0.0, min(0.49, float(cfg.get("safe_margin_x_pct", 0.15))))
+        _mx = int(_margin_pct * width)
+        cv2.line(annotated, (_mx, 0), (_mx, height - 1), (0, 255, 255), 1)
+        cv2.line(annotated, (width - _mx, 0), (width - _mx, height - 1), (0, 255, 255), 1)
+
+        # Filtered framing-anchor marker (magenta tick): the edge-aware anchor's current
+        # low-pass-filtered horizontal error relative to screen center.
+        if anchor_error is not None:
+            _ax = int(screen_center_x + float(anchor_error))
+            cv2.line(annotated, (_ax, screen_center_y - 14), (_ax, screen_center_y + 14), (255, 0, 255), 2)
+
         if not cfg["tracking_enabled"]:
             cv2.putText(annotated, "TRACKING PAUSED", (10, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 200, 255), 2)
-        elif in_scan_mode:
-            time_remaining = max(0.0, cfg["scan_duration_seconds"] - (now - scan_start_time))
-            cv2.putText(annotated, f"SCAN MODE: {time_remaining:.1f}s", (10, height - 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-        elif target_lost_since is not None:
-            debounce_left = max(0.0, cfg["target_lost_debounce_seconds"] - (now - target_lost_since))
-            cv2.putText(annotated, f"TARGET LOST HOLD: {debounce_left:.2f}s", (10, height - 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 165, 255), 2)
+
+        # Tracking state machine + world-space velocity estimate
+        if track_state is not None:
+            v_txt = f"{v_pan_deg_s:+.1f} deg/s" if v_pan_deg_s is not None else "n/a"
+            cv2.putText(
+                annotated,
+                f"STATE: {track_state}  CUE: {cue_source or 'NONE'}  v_pan: {v_txt}",
+                (10, height - 90),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (255, 255, 255),
+                2,
+            )
 
         if cfg["debug_encoder_tracking"]:
             encoder_delta = current_encoder - cfg["center_encoder"]
@@ -1333,7 +1969,6 @@ class AutoTrackerEngine:
 
         target_last_x: Optional[int] = None
         target_last_y: Optional[int] = None
-        target_lost_side = 0
         pan_active = False
         tilt_active = False
         latched_endstop_dir = 0
@@ -1348,14 +1983,43 @@ class AutoTrackerEngine:
         prev_norm_error_y: Optional[float] = None
         last_processed_det_ts = 0.0
         last_frame_mono = 0.0
+        pending_outlier_target: Optional[tuple[int, int]] = None
+        # Approach 1 add-on: previous fresh-detection box size (adaptive Kalman noise source)
+        prev_box_width_px: Optional[float] = None
+        prev_box_area_px: Optional[float] = None
+        # Sticky ByteTrack ID of the currently locked target (None when IDs unavailable)
+        last_track_id: Optional[int] = None
+
+        # Tiered "play gravity" fallback state (Tier 2 cluster / Tier 3 motion)
+        held_secondary_pt: Optional[tuple[int, int]] = None
+        secondary_last_seen: float = 0.0
+        prev_motion_gray: Any = None
 
         target_lost_since: Optional[float] = None
         last_detection_time: float = 0.0
-        in_scan_mode = False
-        scan_start_time = 0.0
+        # Consecutive fresh PRIMARY detections seen while a director recovery phase is active
+        reacquire_hits = 0
+        # Court-zone edge-aware framing anchor (pan error source for PRIMARY boxes)
+        framing_anchor = FramingAnchor()
+
+        # Approach 3 court-zone director: None while DIRECTING; otherwise one of DIR_FAST_BREAK /
+        # DIR_HOOP_HOLD / DIR_MIDCOURT_RESET until reacquire_confirm_frames consecutive fresh
+        # primary detections return the camera to DIRECTING.
+        director_state: Optional[str] = None
+        director_phase_start = 0.0   # when the current anticipation phase began (for time budgets)
+        director_motion_at = 0.0     # MIDCOURT_RESET centering slew may start at/after this time
+        director_hoop_dir = 0        # fast-break direction: +1 right hoop preset, -1 left hoop
+        smoothed_target_vel: Optional[float] = None  # EMA of play velocity, encoder steps/sec
+
+        # Tracking state vocabulary: DIRECTING (driving on a live cue), COASTING (lost but
+        # momentum-carrying within kalman_coast_sec), LOCKED_FALLBACK (cluster/motion cue),
+        # plus the director recovery states FAST_BREAK_ANTICIPATE / HOOP_HOLD / MIDCOURT_RESET.
+        track_state = DIR_DIRECTING
+        v_pan_display: Optional[float] = None
         last_disconnected_frame_ts = 0.0
         last_frame_seq = 0
         last_preview_ts = 0.0
+        last_preview_err_ts = 0.0
 
         while self._running and not self._stop_event.is_set():
             with self._config_lock:
@@ -1374,8 +2038,21 @@ class AutoTrackerEngine:
                 prev_norm_error_y = None
                 target_lost_since = None
                 last_detection_time = 0.0
-                in_scan_mode = False
-                target_lost_side = 0
+                director_state = None
+                director_phase_start = 0.0
+                director_motion_at = 0.0
+                director_hoop_dir = 0
+                smoothed_target_vel = None
+                track_state = DIR_DIRECTING
+                pending_outlier_target = None
+                prev_box_width_px = None
+                prev_box_area_px = None
+                last_track_id = None
+                held_secondary_pt = None
+                secondary_last_seen = 0.0
+                prev_motion_gray = None
+                reacquire_hits = 0
+                framing_anchor.reset()
                 # Reset debug overlay tracking variables
                 debug_raw_target_x = None
                 debug_kalman_target_x = None
@@ -1421,12 +2098,12 @@ class AutoTrackerEngine:
             should_infer = cfg["tracking_enabled"] or has_viewers
 
             if worker is not None and model is not None and should_infer and (frame_count % 2 == 0):
-                worker.submit(frame)
+                worker.submit(frame, frame_ts)
 
             if worker is not None and should_infer:
-                latest_result, det_ts, _ = worker.get_latest()
+                latest_result, det_ts, det_frame_ts, _ = worker.get_latest()
             else:
-                latest_result, det_ts = None, 0.0
+                latest_result, det_ts, det_frame_ts = None, 0.0, 0.0
 
             is_new_detection = det_ts > last_processed_det_ts
             det_dt = (det_ts - last_processed_det_ts) if last_processed_det_ts > 0.0 else 0.0
@@ -1441,66 +2118,294 @@ class AutoTrackerEngine:
             last_frame_mono = now_mono
             loop_dt = max(0.005, min(0.25, loop_dt))  # Clamp to reasonable range
 
-            best_target, best_class = self._select_target(
+            # Coast the world-space Kalman state on frames without a fresh detection
+            # (stale pixels must never feed measurements; they only propagate state).
+            if cfg.get("kalman_enabled", True) and self._kalman_tracker is not None and not is_new_detection:
+                self._kalman_tracker.predict(loop_dt)
+                self._last_kalman_advance_mono = now_mono
+
+            best_target, best_class, selected_track_id = self._select_target(
                 latest_result,
                 model,
                 cfg["target_class_priority"],
                 target_last_x,
                 target_last_y,
+                last_track_id,
             )
+
+            # Approach 2 add-on: while a director recovery phase ("scan") is active, tiny
+            # motion-blur false positives must not count as re-acquisition hits or drive the
+            # camera — ignore candidates whose normalized box area falls below the sanity
+            # floor (formalized in config/UI in CP3).
+            if best_target is not None and director_state is not None and width > 0 and height > 0:
+                _bw = float(best_target[4] - best_target[2])
+                _bh = float(best_target[5] - best_target[3])
+                if (_bw * _bh) / (width * height) < cfg["min_reacquire_area_ratio"]:
+                    best_target = None
+
+            # Outlier gating (2-frame confirmation) — see _gate_target_outlier().
+            if (
+                is_new_detection
+                and best_target is not None
+                and cfg.get("kalman_enabled", True)
+                and self._kalman_tracker is not None
+            ):
+                best_target, pending_outlier_target = self._gate_target_outlier(
+                    best_target,
+                    pending_outlier_target,
+                    self._kalman_tracker,
+                    width,
+                    height,
+                    current_encoder,
+                    cfg,
+                )
 
             # Track last detection time for Kalman coasting when target is lost
             if best_target is not None:
                 last_detection_time = now
+                # Lock onto the surviving selection's track ID (None clears stickiness, e.g.
+                # detect-only fallback); gated-out frames keep the previous lock.
+                last_track_id = selected_track_id
+
+            # ---- Tiered "play gravity" fallback cues --------------------------------
+            # Tier 1 = primary-class lock; momentum COASTING bridges short gaps first;
+            # Tier 2 = held player-cluster centroid (secondary_hold_seconds window);
+            # Tier 3 = motion-blob centroid when the camera is not actively moving.
+            cue_source = "PRIMARY" if best_target is not None else "NONE"
+            fallback_target: Optional[tuple[int, int]] = None
+
+            gray_now: Any = None
+            try:
+                _arr = np.asarray(frame)
+                if getattr(_arr, "ndim", 0) == 3 and _arr.shape[2] >= 3:
+                    gray_now = _arr[:, :, :3].mean(axis=2).astype(np.uint8)
+            except Exception:
+                gray_now = None
+
+            if best_target is not None:
+                held_secondary_pt = None
+                secondary_last_seen = 0.0
+            elif cfg["tracking_enabled"]:
+                secondary_classes = [
+                    str(c).lower() for c in cfg.get("secondary_cluster_classes", ["person", "player"])
+                ]
+                cluster_pt = (
+                    self._select_secondary_target(
+                        latest_result, model, secondary_classes, target_last_x, width
+                    )
+                    if is_new_detection and latest_result is not None
+                    else None
+                )
+                hold_sec = float(cfg.get("secondary_hold_seconds", 2.0))
+                if cluster_pt is not None:
+                    held_secondary_pt = cluster_pt
+                    secondary_last_seen = now
+                elif held_secondary_pt is not None and (now - secondary_last_seen) > hold_sec:
+                    held_secondary_pt = None  # Tier-2 hold window expired
+
+            if best_target is None and cfg["tracking_enabled"]:
+                since_probe = now - last_detection_time if last_detection_time > 0.0 else math.inf
+                kalman_coast_ok = (
+                    cfg.get("kalman_enabled", True)
+                    and self._kalman_tracker is not None
+                    and self._kalman_tracker.is_initialized()
+                    and since_probe <= cfg.get("kalman_coast_sec", 0.60)
+                )
+                if not kalman_coast_ok:  # momentum coasting outranks fallback cues
+                    if held_secondary_pt is not None:
+                        fallback_target = held_secondary_pt
+                        cue_source = "CLUSTER"
+                    elif (
+                        gray_now is not None
+                        and prev_motion_gray is not None
+                        and not (pan_active or tilt_active)
+                    ):
+                        motion_pt = self._motion_centroid(gray_now, prev_motion_gray, cfg)
+                        if motion_pt is not None:
+                            fallback_target = motion_pt
+                            cue_source = "MOTION"
+
+            # Keep the grayscale baseline current for the next frame's Tier-3 diff
+            if gray_now is not None:
+                prev_motion_gray = gray_now
+
+            # Smoothed horizontal play velocity (encoder steps/sec) while DIRECTING — the
+            # fast-break anticipation source when the lock is lost. Kalman world velocity
+            # converted through steps_per_degree; None (no fast-break info) when the filter is
+            # off/uninitialized. Updated only on fresh primary-locked frames, so the value at
+            # loss time reflects the play's motion, not stale history.
+            if director_state is None and best_target is not None:
+                if cfg.get("kalman_enabled", True) and self._kalman_tracker is not None and self._kalman_tracker.is_initialized():
+                    v_deg_s = self._kalman_tracker.peek(0.0)[2]
+                    v_steps_s = float(v_deg_s) * float(cfg["steps_per_degree"])
+                    a_vel = min(1.0, loop_dt / 0.25)
+                    smoothed_target_vel = (
+                        v_steps_s
+                        if smoothed_target_vel is None
+                        else smoothed_target_vel + a_vel * (v_steps_s - smoothed_target_vel)
+                    )
+
+            # Re-acquisition confirmation: while a director recovery phase is active, a primary
+            # lock must be seen on `reacquire_confirm_frames` consecutive fresh detections before
+            # the camera returns to DIRECTING. Fallback cues neither count nor drive mid-recovery.
+            confirm_needed = max(1, int(cfg.get("reacquire_confirm_frames", 2)))
+            if director_state is not None and is_new_detection:
+                reacquire_hits = reacquire_hits + 1 if best_target is not None else 0
+            if director_state is not None and reacquire_hits >= confirm_needed:
+                # Confirmed lock again -> back to DIRECTING (stale velocity must not seed the
+                # next fast-break anticipation).
+                director_state = None
+                director_hoop_dir = 0
+                smoothed_target_vel = None
+                target_lost_since = None
+                track_state = DIR_DIRECTING
+                reacquire_hits = 0
+            director_pending = director_state is not None and reacquire_hits < confirm_needed
 
             if cfg["tracking_enabled"] and xc is not None:
                 try:
-                    if best_target is not None:
-                        target_x, target_y = best_target
+                    if not director_pending and (best_target is not None or fallback_target is not None):
+                        # PRIMARY carries the full box (cx, cy, x1, y1, x2, y2); fallback cues
+                        # are plain centroids. Normalize to center + optional box for framing.
+                        target_box: Optional[tuple[int, int, int, int, int, int]] = None
+                        if best_target is not None:
+                            target_box = best_target
+                            target_x, target_y = target_box[0], target_box[1]
+                        else:
+                            target_x, target_y = fallback_target
+                            # No primary box on fallback cues: stale dims must not seed the
+                            # next primary re-lock's size-jump comparison.
+                            prev_box_width_px = None
+                            prev_box_area_px = None
                         target_last_x, target_last_y = target_x, target_y
                         target_lost_since = None
-                        in_scan_mode = False
-                        target_lost_side = 0
+                        if cue_source == "PRIMARY":
+                            # Clean reseed when returning from COASTING / LOCKED_FALLBACK / any
+                            # director recovery phase *or* whenever the filter is uninitialized.
+                            reacquire_pending = track_state != DIR_DIRECTING
+                            track_state = DIR_DIRECTING
+                        else:
+                            # CLUSTER/MOTION cues steer the camera but never feed or reseed
+                            # the Kalman filter; primary re-acquisition still gets a clean reinit.
+                            reacquire_pending = False
+                            track_state = "LOCKED_FALLBACK"
+                            v_pan_display = None  # no trustworthy velocity while on fallback cue
 
-                        # Initialize/reset Kalman tracker on first valid detection or config change
+                        # Fallback cues are less trustworthy than a locked detection: cap
+                        # drive authority at ~70% so noisy centroids can't slam the pan axis.
+                        cue_speed_scale = 1.0 if cue_source == "PRIMARY" else 0.7
+                        max_pan_speed_eff = int(cfg["max_pan_speed"] * cue_speed_scale)
+                        max_tilt_speed_eff = int(cfg["max_tilt_speed"] * cue_speed_scale)
+
+                        # Initialize Kalman tracker on first valid detection or config change
                         kalman_enabled = cfg.get("kalman_enabled", True)
                         if kalman_enabled and self._kalman_tracker is None:
                             lead_sec = cfg.get("kalman_lead_sec", 0.10)
-                            coast_sec = cfg.get("kalman_coast_sec", 0.25)
-                            process_noise = cfg.get("kalman_process_noise", 1.0)
+                            coast_sec = cfg.get("kalman_coast_sec", 0.60)
                             self._kalman_tracker = KalmanTracker2D(lead_sec=lead_sec, coast_sec=coast_sec)
-                            object.__setattr__(self._kalman_tracker, "_process_noise", process_noise)
 
-                        # Update Kalman tracker with normalized detection position
-                        kalman_target_x_norm = target_x / width if width > 0 else 0.5
-                        kalman_target_y_norm = target_y / height if height > 0 else 0.5
+                        steps_per_deg = cfg["steps_per_degree"]
+                        hfov_deg = cfg["camera_hfov_deg"]
 
-                        # Apply framing offset for vertical centering adjustment
+                        # Framing offset is applied once at the setpoint stage (below), not on the measurement
                         framing_offset_y = cfg.get("framing_offset_y", 0.0)
-                        kalman_target_y_norm = clamp(kalman_target_y_norm + framing_offset_y, 0.01, 0.99)
 
-                        if kalman_enabled and self._kalman_tracker is not None:
-                            kalman_pred_x, kalman_pred_y, vx_state = self._kalman_tracker.update(
-                                kalman_target_x_norm,
-                                kalman_target_y_norm,
-                                dt=loop_dt,
-                            )
+                        kalman_state: Optional[tuple[float, float, float]] = None
+                        if (
+                            kalman_enabled
+                            and self._kalman_tracker is not None
+                            and cue_source == "PRIMARY"
+                        ):
+                            if is_new_detection:
+                                # World-space measurement: encoder pan interpolated at the frame's
+                                # capture time + HFOV-mapped screen offset. Only fresh detections
+                                # feed measurements; stale frames only coast via predict().
+                                det_enc_pan = (
+                                    xc.get_position_at(det_frame_ts)["pan"]
+                                    if (xc is not None and det_frame_ts > 0.0)
+                                    else float(current_encoder)
+                                )
+                                world_pan_deg = pixel_x_to_world_pan_deg(
+                                    target_x, width, det_enc_pan, steps_per_deg, hfov_deg
+                                )
+                                # Approach 1 add-on: adaptive measurement noise (R inflation). The
+                                # `action` class is a variable-sized player cluster; sudden box
+                                # width/area jumps create phantom center-point velocity spikes. On
+                                # a large size jump the filter trusts its prediction more (larger R)
+                                # until the box stabilizes (thresholds formalized in CP3).
+                                effective_meas_noise = cfg["kalman_measurement_noise"]
+                                if target_box is not None:
+                                    bw_px = float(target_box[4] - target_box[2])
+                                    bh_px = float(target_box[5] - target_box[3])
+                                    area_px = bw_px * bh_px
+                                    if prev_box_width_px is not None and prev_box_area_px is not None:
+                                        width_delta = abs(bw_px - prev_box_width_px) / max(prev_box_width_px, 1.0)
+                                        area_delta = abs(area_px - prev_box_area_px) / max(prev_box_area_px, 1.0)
+                                        size_jump = max(width_delta, area_delta * 0.5)
+                                        if size_jump > cfg["bbox_jitter_threshold"]:
+                                            effective_meas_noise = cfg["kalman_measurement_noise"] * (
+                                                1.0 + cfg["bbox_noise_scale"] * size_jump
+                                            )
+                                    prev_box_width_px = bw_px
+                                    prev_box_area_px = area_px
+                                # Clean reseed when returning from COASTING/HOLD/SCAN *or* whenever the
+                                # filter is uninitialized (fresh start / post-reset): no stale-covariance
+                                # snap through update(), which would otherwise kick the velocity estimate.
+                                if reacquire_pending or not self._kalman_tracker.is_initialized():
+                                    self._kalman_tracker.reinit(
+                                        world_pan_deg,
+                                        (target_y / height) if height > 0 else 0.5,
+                                    )
+                                    framing_anchor.reset()  # clean-slate smoothing on re-lock
+                                    self._last_kalman_advance_mono = now_mono
+                                    kalman_state = self._kalman_tracker.peek(0.0)
+                                else:
+                                    # Propagate exactly the wall time since the state was last advanced;
+                                    # stale frames already did via predict(loop_dt) — never double-count.
+                                    dt_adv = kalman_update_dt(
+                                        self._last_kalman_advance_mono, now_mono, det_dt, loop_dt
+                                    )
+                                    kalman_state = self._kalman_tracker.update(
+                                        world_pan_deg,
+                                        (target_y / height) if height > 0 else 0.5,
+                                        dt=dt_adv if dt_adv > 0.0 else loop_dt,
+                                        process_noise=cfg["kalman_process_noise"],
+                                        measurement_noise=effective_meas_noise,
+                                    )
+                                    self._last_kalman_advance_mono = now_mono
+                            else:
+                                # Intermediate frame: state already coasted via predict(loop_dt) above.
+                                # Fall back to raw target until the filter has a first measurement.
+                                kalman_state = (
+                                    self._kalman_tracker.peek(0.0)
+                                    if self._kalman_tracker.is_initialized()
+                                    else None
+                                )
 
-                            # Look-ahead framing: shift horizontal setpoint based on predicted velocity (vx)
+                        if kalman_state is not None:
+                            kalman_pan_deg, kalman_norm_y, v_pan_deg_s = kalman_state
+                            v_pan_display = v_pan_deg_s
+
+                            # Look-ahead framing in world space (degrees) based on v_pan_deg_s
                             lookahead_enabled = cfg.get("lookahead_enabled", True)
                             lookahead_x_gain = cfg.get("lookahead_x_gain", 0.15)
                             lookahead_max_offset = cfg.get("lookahead_max_offset", 0.12)
 
+                            kalman_pan_setpoint = kalman_pan_deg
                             if lookahead_enabled:
-                                look_offset_x = vx_state * cfg.get("kalman_lead_sec", 0.10) * lookahead_x_gain
-                                look_offset_x = min(abs(look_offset_x), lookahead_max_offset)
-                                look_offset_x = look_offset_x if vx_state >= 0 else -look_offset_x
-                                kalman_target_x_norm = clamp(kalman_pred_x + look_offset_x, 0.01, 0.99)
-                            else:
-                                kalman_target_x_norm = clamp(kalman_pred_x, 0.01, 0.99)
+                                max_look_offset_deg = abs(lookahead_max_offset) * hfov_deg
+                                look_offset_deg = v_pan_deg_s * cfg.get("kalman_lead_sec", 0.10) * lookahead_x_gain
+                                kalman_pan_setpoint += clamp(look_offset_deg, -max_look_offset_deg, max_look_offset_deg)
 
-                            kalman_target_x_px = int(kalman_target_x_norm * width)
-                            kalman_target_y_px = int(clamp(kalman_pred_y + framing_offset_y, 0.01, 0.99) * height)
+                            # Convert world-space setpoint back to screen error via the CURRENT encoder,
+                            # so camera rotation cancels out of the horizontal error signal
+                            kalman_target_x_px = int(
+                                screen_center_x
+                                + world_pan_deg_to_error_px(
+                                    kalman_pan_setpoint, width, current_encoder, steps_per_deg, hfov_deg
+                                )
+                            )
+                            kalman_target_y_px = int(clamp(kalman_norm_y + framing_offset_y, 0.01, 0.99) * height)
 
                             debug_raw_target_x = target_x
                             debug_raw_target_y = target_y
@@ -1519,8 +2424,26 @@ class AutoTrackerEngine:
                             else (kalman_target_x_px - screen_center_x, kalman_target_y_px - screen_center_y)
                         )
 
+                        # Court-zone edge-aware anchor: PRIMARY boxes steer on safe-margin breach
+                        # (hold zone + proportional push + low-pass), decoupling pan from the raw
+                        # box-center jitter of variable-sized detections. Fallback cues keep the
+                        # center-offset path above (no full box available).
+                        if cue_source == "PRIMARY" and target_box is not None:
+                            framing_anchor.smoothing_alpha = float(cfg.get("anchor_smoothing_alpha", 0.25))
+                            error_x_px = framing_anchor.compute(target_box, width, cfg)
+
                         thresh_x = cfg["deadband_exit_x"] if pan_active else cfg["deadband_enter_x"]
                         thresh_y = cfg["deadband_exit_y"] if tilt_active else cfg["deadband_enter_y"]
+
+                        slew_enabled = cfg.get("slew_rate_enabled", True)
+                        max_pan_accel = cfg.get("max_pan_accel", 3500.0)
+                        max_tilt_accel = cfg.get("max_tilt_accel", 1500.0)
+
+                        # When the world-space Kalman setpoint already carries velocity look-ahead,
+                        # attenuate the raw-error D term so motion isn't double-counted; keep it clean
+                        # (zeroed) on fresh detections and gently scaled otherwise.
+                        ff_active = kalman_state is not None and cfg.get("lookahead_enabled", True)
+                        pan_kd_eff = 0.0 if ff_active else cfg["pan_kd"]
 
                         pan_dir = 0x03
                         pan_speed = 0
@@ -1536,6 +2459,9 @@ class AutoTrackerEngine:
                                 pan_active = False
                                 pan_dir = 0x03
                                 pan_speed = 0
+                                # Step slew toward zero but never command motion into the latch
+                                if slew_enabled and self._pan_slew is not None:
+                                    self._pan_slew.update(0.0, loop_dt, max_accel=max_pan_accel)
                             else:
                                 pan_active = True
                                 pan_dir = 0x02 if move_sign > 0 else 0x01
@@ -1544,24 +2470,24 @@ class AutoTrackerEngine:
                                     half_span_px=screen_center_x,
                                     deadband_px=thresh_x,
                                     min_speed=cfg["min_pan_speed"],
-                                    max_speed=cfg["max_pan_speed"],
-                                    kd=cfg["pan_kd"],
+                                    max_speed=max_pan_speed_eff,
+                                    kd=pan_kd_eff,
                                     prev_norm_error=prev_norm_error_x,
                                     dt=det_dt,
                                     is_new_detection=is_new_detection,
+                                    curve_exponent=cfg["speed_curve_exponent"],
                                 )
                                 if is_new_detection:
                                     prev_norm_error_x = norm_err_x
 
-                                slew_enabled = cfg.get("slew_rate_enabled", True)
-                                max_pan_accel = cfg.get("max_pan_accel", 800.0)
                                 if slew_enabled and self._pan_slew is None:
                                     self._pan_slew = SlewRateLimiter(max_accel=max_pan_accel, dt=loop_dt)
-                                pan_speed = (
-                                    abs(int(self._pan_slew.update(move_sign * raw_pan_speed, loop_dt)))
+                                signed_vel = (
+                                    self._pan_slew.update(move_sign * raw_pan_speed, loop_dt, max_accel=max_pan_accel)
                                     if slew_enabled and self._pan_slew is not None
-                                    else int(raw_pan_speed)
+                                    else move_sign * raw_pan_speed
                                 )
+                                pan_speed = abs(int(signed_vel))
 
                                 pan_speed, hit_limit = apply_hard_endstop(move_sign, pan_speed, current_encoder, cfg)
                                 if hit_limit:
@@ -1569,12 +2495,68 @@ class AutoTrackerEngine:
                                     pan_active = False
                                     pan_dir = 0x03
                                     pan_speed = 0
+                                    if self._pan_slew is not None:
+                                        self._pan_slew.reset()
                                     xc.force_pan_stop()
                         else:
+                            # In deadband (or holding): decay slew smoothly and creep at the residual
+                            # speed until it drops below threshold, instead of a snap-stop.
                             pan_active = False
                             prev_norm_error_x = None
+                            if slew_enabled and self._pan_slew is not None:
+                                decayed = self._pan_slew.update(0.0, loop_dt, max_accel=max_pan_accel)
+                                if abs(decayed) >= SLEW_OUTPUT_THRESHOLD and latched_endstop_dir == 0:
+                                    sign = 1 if decayed > 0 else -1
+                                    creep_speed, hit_limit = apply_hard_endstop(sign, abs(int(decayed)), current_encoder, cfg)
+                                    if hit_limit:
+                                        latched_endstop_dir = sign
+                                        pan_dir = 0x03
+                                        pan_speed = 0
+                                        self._pan_slew.reset()
+                                        xc.force_pan_stop()
+                                    else:
+                                        pan_dir = 0x02 if sign > 0 else 0x01
+                                        pan_speed = creep_speed
+                                else:
+                                    pan_dir = 0x03
+                                    pan_speed = 0
 
-                        if abs(error_y_px) > thresh_y:
+                        # Court elevation curve (Approach 3 CP2): when enabled, tilt is driven by
+                        # a pan-keyed piecewise-linear profile instead of reactive vertical box
+                        # chasing — action-box height fluctuations are ignored entirely. The
+                        # pixel-based tilt path below remains the fallback when disabled.
+                        if cfg.get("use_court_tilt_curve", True):
+                            cur_tilt_d = xc.get_cached_position().get("tilt", 0)
+                            curve_target_tilt = target_tilt_for_pan(current_encoder, cfg)
+                            tilt_err_steps = float(curve_target_tilt) - float(cur_tilt_d)
+                            deadband_steps = float(cfg.get("tilt_curve_deadband_steps", 25))
+                            if abs(tilt_err_steps) > deadband_steps:
+                                tilt_active = True
+                                prev_norm_error_y = None
+                                tilt_sign = 1 if tilt_err_steps > 0 else -1
+                                tilt_dir = 0x02 if tilt_sign > 0 else 0x01
+                                # Proportional ramp (~full authority by ~300 steps of curve error),
+                                # capped at the axis max and smoothed through the tilt slew limiter.
+                                raw_tilt_speed = min(
+                                    max_tilt_speed_eff,
+                                    max(cfg["min_tilt_speed"], int(abs(tilt_err_steps) * 5.0)),
+                                )
+                                if slew_enabled and self._tilt_slew is None:
+                                    self._tilt_slew = SlewRateLimiter(max_accel=max_tilt_accel, dt=loop_dt)
+                                tilt_speed = (
+                                    abs(int(self._tilt_slew.update(tilt_sign * raw_tilt_speed, loop_dt, max_accel=max_tilt_accel)))
+                                    if slew_enabled and self._tilt_slew is not None
+                                    else int(raw_tilt_speed)
+                                )
+                            else:
+                                # Inside the curve deadband: settle tilt smoothly (no creep command).
+                                tilt_active = False
+                                prev_norm_error_y = None
+                                tilt_dir = 0x03
+                                tilt_speed = 0
+                                if slew_enabled and self._tilt_slew is not None:
+                                    self._tilt_slew.update(0.0, loop_dt, max_accel=max_tilt_accel)
+                        elif abs(error_y_px) > thresh_y:
                             tilt_active = True
                             tilt_sign = 1 if error_y_px > 0 else -1
                             tilt_dir = 0x02 if tilt_sign > 0 else 0x01
@@ -1583,70 +2565,267 @@ class AutoTrackerEngine:
                                 half_span_px=screen_center_y,
                                 deadband_px=thresh_y,
                                 min_speed=cfg["min_tilt_speed"],
-                                max_speed=cfg["max_tilt_speed"],
+                                max_speed=max_tilt_speed_eff,
                                 kd=cfg["tilt_kd"],
                                 prev_norm_error=prev_norm_error_y,
                                 dt=det_dt,
                                 is_new_detection=is_new_detection,
+                                curve_exponent=cfg["speed_curve_exponent"],
                             )
                             if is_new_detection:
                                 prev_norm_error_y = norm_err_y
 
-                            slew_enabled = cfg.get("slew_rate_enabled", True)
-                            max_tilt_accel = cfg.get("max_tilt_accel", 400.0)
                             if slew_enabled and self._tilt_slew is None:
                                 self._tilt_slew = SlewRateLimiter(max_accel=max_tilt_accel, dt=loop_dt)
                             tilt_speed = (
-                                abs(int(self._tilt_slew.update(tilt_sign * raw_tilt_speed, loop_dt)))
+                                abs(int(self._tilt_slew.update(tilt_sign * raw_tilt_speed, loop_dt, max_accel=max_tilt_accel)))
                                 if slew_enabled and self._tilt_slew is not None
                                 else int(raw_tilt_speed)
                             )
                         else:
+                            # Decay tilt slew smoothly; creep at residual speed instead of snapping to stop
                             tilt_active = False
                             prev_norm_error_y = None
+                            if slew_enabled and self._tilt_slew is not None:
+                                decayed_tilt = self._tilt_slew.update(0.0, loop_dt, max_accel=max_tilt_accel)
+                                if abs(decayed_tilt) >= SLEW_OUTPUT_THRESHOLD:
+                                    tilt_sign = 1 if decayed_tilt > 0 else -1
+                                    tilt_dir = 0x02 if tilt_sign > 0 else 0x01
+                                    tilt_speed = abs(int(decayed_tilt))
+                                else:
+                                    tilt_dir = 0x03
+                                    tilt_speed = 0
 
                         xc.move(pan_dir, tilt_dir, pan_speed, tilt_speed)
                     else:
+                        # No fresh target this frame. Momentum coasting: while within
+                        # kalman_coast_sec of the last detection, keep driving through the
+                        # same speed controller with exponentially decayed velocity instead
+                        # of a snap-stop; once that window expires the court-zone director
+                        # recovery machine takes over (see below).
                         pan_active = False
                         tilt_active = False
                         prev_norm_error_x = None
                         prev_norm_error_y = None
+                        v_pan_display = None  # COASTING re-sets it below; director states show "n/a"
+                        # Leaving a primary lock: box-size history must not survive the gap
+                        prev_box_width_px = None
+                        prev_box_area_px = None
 
-                        if target_lost_since is None:
-                            target_lost_since = now
-                            xc.stop()
+                        since_detection = now - last_detection_time if last_detection_time > 0.0 else math.inf
+                        coast_sec = cfg.get("kalman_coast_sec", 0.60)
+                        kalman_enabled_now = cfg.get("kalman_enabled", True)
+                        can_coast = (
+                            kalman_enabled_now
+                            and self._kalman_tracker is not None
+                            and self._kalman_tracker.is_initialized()
+                            and since_detection <= coast_sec
+                            and director_state is None  # director recovery takes priority over momentum
+                        )
 
-                        if (now - target_lost_since) >= cfg["target_lost_debounce_seconds"]:
-                            if not in_scan_mode:
-                                in_scan_mode = True
-                                scan_start_time = now
-                                if target_lost_side == 0:
-                                    target_lost_side = -1 if target_last_x < screen_center_x else 1
+                        if can_coast:
+                            track_state = "COASTING"
 
-                            base_scan_speed = min(int(cfg["max_pan_speed"] * cfg["scan_speed_multiplier"]), 10000)
+                            # Decay world-space velocity exponentially; keep the filter state
+                            # propagating so the setpoint tracks momentum smoothly.
+                            decay = math.exp(-cfg.get("coast_velocity_decay", 2.5) * loop_dt)
+                            self._kalman_tracker.decay_velocity(decay)
+                            coast_pan_deg, coast_norm_y, v_coast = self._kalman_tracker.peek(0.0)
+                            v_pan_display = v_coast
 
-                            if target_lost_side < 0 and current_encoder <= (cfg["left_endstop"] + cfg["hard_stop_margin_steps"]):
-                                target_lost_side = 1
-                                scan_start_time = now
-                                latched_endstop_dir = 0
-                            elif target_lost_side > 0 and current_encoder >= (cfg["right_endstop"] - cfg["hard_stop_margin_steps"]):
-                                target_lost_side = -1
-                                scan_start_time = now
-                                latched_endstop_dir = 0
+                            # Coast setpoint: velocity-only lead (no fresh-error lookahead),
+                            # converted through the CURRENT encoder like the LOCKED path.
+                            steps_per_deg_c = cfg["steps_per_degree"]
+                            hfov_deg_c = cfg["camera_hfov_deg"]
+                            slew_enabled_c = cfg.get("slew_rate_enabled", True)
+                            max_pan_accel_c = cfg.get("max_pan_accel", 3500.0)
 
-                            scan_speed, hit_limit = apply_hard_endstop(target_lost_side, base_scan_speed, current_encoder, cfg)
-                            if hit_limit:
-                                xc.force_pan_stop()
-                                target_lost_side *= -1
-                                scan_start_time = now
+                            coast_setpoint_x_px = int(
+                                screen_center_x
+                                + world_pan_deg_to_error_px(
+                                    coast_pan_deg, width, current_encoder, steps_per_deg_c, hfov_deg_c
+                                )
+                            )
+                            coast_err_x = coast_setpoint_x_px - screen_center_x
+
+                            # Defaults: no motion this frame unless a drive branch fires below
+                            pan_dir = 0x03
+                            pan_speed = 0
+                            tilt_dir = 0x03
+                            tilt_speed = 0
+
+                            if abs(coast_err_x) > cfg["deadband_exit_x"]:
+                                move_sign = 1 if coast_err_x > 0 else -1
+                                if latched_endstop_dir == move_sign:
+                                    pan_speed = 0
+                                    if slew_enabled_c and self._pan_slew is not None:
+                                        self._pan_slew.update(0.0, loop_dt, max_accel=max_pan_accel_c)
+                                else:
+                                    # Drive toward the coast setpoint at a speed proportional to the
+                                    # remaining momentum, capped by normal PD authority.
+                                    raw_speed = min(
+                                        cfg["max_pan_speed"],
+                                        int(abs(v_coast) * (width / max(hfov_deg_c, 1e-9)) * 3.0),
+                                    )
+                                    if slew_enabled_c and self._pan_slew is None:
+                                        self._pan_slew = SlewRateLimiter(max_accel=max_pan_accel_c, dt=loop_dt)
+                                    signed_vel = (
+                                        self._pan_slew.update(
+                                            move_sign * raw_speed, loop_dt, max_accel=max_pan_accel_c
+                                        )
+                                        if slew_enabled_c and self._pan_slew is not None
+                                        else move_sign * raw_speed
+                                    )
+                                    pan_dir = 0x02 if move_sign > 0 else 0x01
+                                    pan_speed = abs(int(signed_vel))
+                                    pan_speed, hit_limit = apply_hard_endstop(move_sign, pan_speed, current_encoder, cfg)
+                                    if hit_limit:
+                                        latched_endstop_dir = move_sign
+                                        pan_dir = 0x03
+                                        pan_speed = 0
+                                        if self._pan_slew is not None:
+                                            self._pan_slew.reset()
+                                        xc.force_pan_stop()
+
                             else:
-                                scan_dir = 0x01 if target_lost_side < 0 else 0x02
-                                xc.move(scan_dir, 0x03, scan_speed, 0)
+                                # Coast setpoint inside the deadband: bleed residual slew toward zero
+                                # (no creep command) so a mid-coast relock never inherits stale momentum.
+                                if slew_enabled_c and self._pan_slew is not None:
+                                    self._pan_slew.update(0.0, loop_dt, max_accel=max_pan_accel_c)
 
-                            if (now - scan_start_time) >= cfg["scan_duration_seconds"]:
-                                in_scan_mode = False
-                                target_lost_side *= -1
+                            # Tilt: decay residual slew, no new motion commands
+                            max_tilt_accel_c = cfg.get("max_tilt_accel", 1500.0)
+                            if slew_enabled_c and self._tilt_slew is not None:
+                                decayed_tilt_c = self._tilt_slew.update(0.0, loop_dt, max_accel=max_tilt_accel_c)
+                                if abs(decayed_tilt_c) >= SLEW_OUTPUT_THRESHOLD:
+                                    tilt_dir = 0x02 if decayed_tilt_c > 0 else 0x01
+                                    tilt_speed = abs(int(decayed_tilt_c))
+
+                            xc.move(pan_dir, tilt_dir, pan_speed, tilt_speed)
+                        else:
+                            # ---- Approach 3: Court-Zone director recovery -------------------------
+                            # Momentum window expired (or never applicable): run the basketball-aware
+                            # anticipation machine. FAST_BREAK_ANTICIPATE / HOOP_HOLD are time-boxed and
+                            # hand off to MIDCOURT_RESET, which centers on center_encoder / midcourt_tilt
+                            # at reset_pan_speed and waits there for re-acquisition. Every preset slew
+                            # passes through SlewRateLimiter + apply_hard_endstop(); the latch and the
+                            # force-stop bypass are never weakened. Return to DIRECTING requires
+                            # reacquire_confirm_frames consecutive fresh primary detections (handled
+                            # upstream, which also suppresses fallback cues while recovery is active).
+                            slew_enabled_r = cfg.get("slew_rate_enabled", True)
+                            max_pan_accel_r = cfg.get("max_pan_accel", 3500.0)
+                            max_tilt_accel_r = cfg.get("max_tilt_accel", 1500.0)
+                            reset_speed = int(cfg.get("reset_pan_speed", 1800))
+
+                            if director_state is None:
+                                # First lost frame after the momentum window: decide the phase once and
+                                # halt immediately (queued stop + limiter reset clears stale momentum).
+                                director_state = self._director_entry_state(current_encoder, smoothed_target_vel, cfg)
+                                director_phase_start = now
+                                reacquire_hits = 0
+                                target_lost_since = now
+                                if director_state == DIR_FAST_BREAK:
+                                    # Direction of motion: +1 -> right hoop preset, -1 -> left hoop.
+                                    director_hoop_dir = 1 if (smoothed_target_vel or 0.0) > 0 else -1
+                                # MIDCOURT_RESET entered directly from a plain loss waits out
+                                # extended_loss_reset_sec before its centering slew begins; phases
+                                # handed off below start moving immediately.
+                                director_motion_at = (
+                                    now + float(cfg.get("extended_loss_reset_sec", 2.0))
+                                    if director_state == DIR_MIDCOURT_RESET
+                                    else now
+                                )
+                                track_state = director_state
                                 xc.stop()
+                                # Clear stale slew velocity so no momentum survives the stop
+                                for limiter in (self._pan_slew, self._tilt_slew):
+                                    if limiter is not None:
+                                        limiter.reset()
+                            elif self._director_phase_expired(director_state, director_phase_start, now, cfg):
+                                # Anticipation budget exhausted -> the centering reset takes over.
+                                director_state = DIR_MIDCOURT_RESET
+                                director_phase_start = now
+                                director_motion_at = now
+                                track_state = director_state
+
+                            pan_dir = 0x03
+                            tilt_dir = 0x03
+                            pan_speed = 0
+                            tilt_speed = 0
+
+                            if director_state == DIR_HOOP_HOLD:
+                                # Near-hoop scrum: hold position for hoop_hold_sec. Settle residual
+                                # slew toward zero without commanding creep motion.
+                                if slew_enabled_r and self._pan_slew is not None:
+                                    self._pan_slew.update(0.0, loop_dt, max_accel=max_pan_accel_r)
+                                if slew_enabled_r and self._tilt_slew is not None:
+                                    self._tilt_slew.update(0.0, loop_dt, max_accel=max_tilt_accel_r)
+                            else:
+                                # FAST_BREAK_ANTICIPATE (slew toward the anticipated hoop) or
+                                # MIDCOURT_RESET (center on center_encoder), both at reset_pan_speed
+                                # through the slew limiter + hard-endstop enforcement.
+                                if director_state == DIR_FAST_BREAK:
+                                    target_pan_r = float(
+                                        cfg["right_hoop_pan"] if director_hoop_dir > 0 else cfg["left_hoop_pan"]
+                                    )
+                                else:
+                                    target_pan_r = float(cfg.get("center_encoder", 0))
+                                err_pan_r = target_pan_r - float(current_encoder)
+
+                                arrival_band_steps = 40  # encoder-step band counted as "arrived"
+                                if abs(err_pan_r) <= arrival_band_steps or now < director_motion_at:
+                                    # Waiting out the extended-loss timer, or already at the preset:
+                                    # settle residual slew without commanding creep motion.
+                                    if slew_enabled_r and self._pan_slew is not None:
+                                        self._pan_slew.update(0.0, loop_dt, max_accel=max_pan_accel_r)
+                                else:
+                                    move_sign_r = 1 if err_pan_r > 0 else -1
+                                    if latched_endstop_dir != 0 and move_sign_r != latched_endstop_dir:
+                                        latched_endstop_dir = 0
+                                    if latched_endstop_dir == move_sign_r:
+                                        # Latch blocks this direction: hold until re-acquisition.
+                                        if slew_enabled_r and self._pan_slew is not None:
+                                            self._pan_slew.update(0.0, loop_dt, max_accel=max_pan_accel_r)
+                                    else:
+                                        if slew_enabled_r and self._pan_slew is None:
+                                            self._pan_slew = SlewRateLimiter(max_accel=max_pan_accel_r, dt=loop_dt)
+                                        signed_vel_r = (
+                                            self._pan_slew.update(move_sign_r * reset_speed, loop_dt, max_accel=max_pan_accel_r)
+                                            if slew_enabled_r and self._pan_slew is not None
+                                            else move_sign_r * reset_speed
+                                        )
+                                        pan_dir = 0x02 if move_sign_r > 0 else 0x01
+                                        pan_speed = abs(int(signed_vel_r))
+                                        pan_speed, hit_limit_r = apply_hard_endstop(move_sign_r, pan_speed, current_encoder, cfg)
+                                        if hit_limit_r:
+                                            latched_endstop_dir = move_sign_r
+                                            pan_dir = 0x03
+                                            pan_speed = 0
+                                            if self._pan_slew is not None:
+                                                self._pan_slew.reset()
+                                            xc.force_pan_stop()
+
+                                # Tilt (MIDCOURT_RESET only): ease toward midcourt_tilt through the
+                                # tilt slew limiter, capped at the axis max. Fast break keeps elevation.
+                                if director_state == DIR_MIDCOURT_RESET and now >= director_motion_at:
+                                    err_tilt_r = float(cfg.get("midcourt_tilt", 0)) - float(xc.get_cached_position().get("tilt", 0))
+                                    tilt_deadband_steps = float(cfg.get("tilt_curve_deadband_steps", 25))
+                                    if abs(err_tilt_r) > tilt_deadband_steps:
+                                        tilt_sign_r = 1 if err_tilt_r > 0 else -1
+                                        tilt_dir = 0x02 if tilt_sign_r > 0 else 0x01
+                                        raw_tilt_speed_r = min(
+                                            int(cfg["max_tilt_speed"]),
+                                            max(int(cfg["min_tilt_speed"]), int(abs(err_tilt_r) * 5.0)),
+                                        )
+                                        if slew_enabled_r and self._tilt_slew is None:
+                                            self._tilt_slew = SlewRateLimiter(max_accel=max_tilt_accel_r, dt=loop_dt)
+                                        tilt_speed = (
+                                            abs(int(self._tilt_slew.update(tilt_sign_r * raw_tilt_speed_r, loop_dt, max_accel=max_tilt_accel_r)))
+                                            if slew_enabled_r and self._tilt_slew is not None
+                                            else int(raw_tilt_speed_r)
+                                        )
+
+                            xc.move(pan_dir, tilt_dir, pan_speed, tilt_speed)
                 except Exception as exc:
                     import traceback
                     print(f"[TRACKING LOOP ERROR] {exc}")
@@ -1654,26 +2833,39 @@ class AutoTrackerEngine:
 
             with self._status_lock:
                 self._target_detected = best_target is not None
-                self._in_scan_mode = in_scan_mode and cfg["tracking_enabled"]
+                # Status compat key: True while a director recovery phase is active.
+                self._in_scan_mode = director_state is not None and cfg["tracking_enabled"]
                 self._active_target_class = best_class
 
             # CPU-saving stream: only annotate and JPEG-encode when Web GUI viewers exist (~10-12 FPS)
             if has_viewers and (now_mono - last_preview_ts) >= 0.085:
                 last_preview_ts = now_mono
-                annotated = self._draw_overlays(
-                    frame=frame,
-                    cfg=cfg,
-                    latest_result=latest_result,
-                    best_target=best_target,
-                    current_encoder=current_encoder,
-                    latched_endstop_dir=latched_endstop_dir,
-                    in_scan_mode=in_scan_mode,
-                    scan_start_time=scan_start_time,
-                    target_lost_since=target_lost_since,
-                    now=now,
-                    debug_raw_target_x=debug_raw_target_x,
-                    debug_raw_target_y=debug_raw_target_y,
-                    debug_kalman_target_x=debug_kalman_target_x,
-                    debug_kalman_target_y=debug_kalman_target_y,
-                )
-                self._publish_jpeg(annotated)
+                try:
+                    annotated = self._draw_overlays(
+                        frame=frame,
+                        cfg=cfg,
+                        latest_result=latest_result,
+                        best_target=best_target,
+                        current_encoder=current_encoder,
+                        latched_endstop_dir=latched_endstop_dir,
+                        now=now,
+                        debug_raw_target_x=debug_raw_target_x,
+                        debug_raw_target_y=debug_raw_target_y,
+                        debug_kalman_target_x=debug_kalman_target_x,
+                        debug_kalman_target_y=debug_kalman_target_y,
+                        track_state=track_state if cfg["tracking_enabled"] else None,
+                        v_pan_deg_s=v_pan_display,
+                        cue_source=cue_source if cfg["tracking_enabled"] else None,
+                        anchor_error=framing_anchor.smoothed_error,
+                    )
+                    self._publish_jpeg(annotated)
+                except Exception as exc:
+                    # Overlay/publish failures must never kill the tracking thread: a dead loop
+                    # would strand the camera on its last command (e.g. an unbroken SCAN sweep).
+                    # Throttled logging; camera control keeps running regardless.
+                    if now_mono - last_preview_err_ts >= 10.0:
+                        last_preview_err_ts = now_mono
+                        import traceback
+
+                        print(f"[PREVIEW ERROR] {exc}")
+                        traceback.print_exc()

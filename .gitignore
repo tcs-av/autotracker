@@ -6,3 +6,4 @@ config.json
 *.onnx
 *_openvino_model/
 models/
+tests/
