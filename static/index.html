@@ -196,15 +196,15 @@
           <legend>Recovery &amp; Encoder Endstops</legend>
           <div class="field-grid">
             <label>
-              <span>Lost Debounce (s)</span>
+              <span>Lost Debounce (s) (Legacy / unused)</span>
               <input type="number" step="0.1" min="0" name="target_lost_debounce_seconds" />
             </label>
             <label>
-              <span>Scan Duration (s)</span>
+              <span>Scan Duration (s) (Legacy / unused)</span>
               <input type="number" step="0.1" min="0.1" name="scan_duration_seconds" />
             </label>
             <label>
-              <span>Scan Speed Multiplier</span>
+              <span>Scan Speed Multiplier (Legacy / unused)</span>
               <input type="number" step="0.05" min="0.05" max="1" name="scan_speed_multiplier" />
             </label>
             <label class="checkbox-label">
@@ -220,7 +220,7 @@
               <input type="number" step="0.1" min="0.1" max="30" name="secondary_hold_seconds" />
             </label>
             <label>
-              <span>Neutral Tilt Encoder</span>
+              <span>Neutral Tilt Encoder (Legacy / unused)</span>
               <input type="number" name="neutral_tilt_encoder" />
             </label>
             <label>
@@ -260,6 +260,14 @@
             <label class="checkbox-label">
               <input type="checkbox" name="use_court_tilt_curve" />
               <span>Use Court Elevation Curve (pan-keyed tilt)</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" name="use_framing_anchor" />
+              <span>Use Framing Anchor (edge-aware pan error)</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" name="tilt_encoder_inverted" />
+              <span>Tilt Encoder Inverted</span>
             </label>
             <label>
               <span>Safe Margin X (%)</span>
@@ -381,11 +389,11 @@
             </label>
             <label>
               <span>Max Pan Acceleration</span>
-              <input type="number" step="10" min="0" max="2000" name="max_pan_accel" />
+              <input type="number" step="10" min="0" max="20000" name="max_pan_accel" />
             </label>
             <label>
               <span>Max Tilt Acceleration</span>
-              <input type="number" step="10" min="0" max="2000" name="max_tilt_accel" />
+              <input type="number" step="10" min="0" max="20000" name="max_tilt_accel" />
             </label>
           </div>
         </fieldset>

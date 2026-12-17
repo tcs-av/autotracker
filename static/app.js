@@ -102,6 +102,8 @@ const BOOL_FIELDS = new Set([
   "use_bytetrack",
   // Court-zone director (Approach 3)
   "use_court_tilt_curve",
+  "use_framing_anchor",
+  "tilt_encoder_inverted",
 ]);
 
 function renderTrackingToggle(enabled) {

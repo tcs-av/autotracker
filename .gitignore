@@ -7,3 +7,4 @@ config.json
 *_openvino_model/
 models/
 tests/
+.DS_Store
